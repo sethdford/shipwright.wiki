@@ -1,4 +1,4 @@
-The ADR is ready. Here's the complete Architecture Decision Record:
+Now I have complete context. Here's the ADR:
 
 ---
 
@@ -6,93 +6,85 @@ The ADR is ready. Here's the complete Architecture Decision Record:
 
 ## Context
 
-The `shipwright status` command (`scripts/cct-status.sh`, ~170 lines) currently produces a human-readable dashboard with ANSI colors and Unicode box-drawing characters. It collects three categories of data:
+`shipwright status` (`scripts/cct-status.sh`, 169 lines) is a read-only dashboard that displays three sections: tmux windows, team configurations, and task progress. It currently accepts **no arguments** — it runs straight through with ANSI-colored output only.
 
-1. **Tmux windows** — finds Claude-related tmux windows, their pane counts, and active/idle status
-2. **Team configs** — reads `~/.claude/teams/*.json` for member counts and names
-3. **Task lists** — iterates `~/.claude/tasks/`, counts statuses, calculates progress percentages
+Machine-readable output is needed for scripting, CI dashboards, and programmatic consumption. The project already has an established `--json` pattern in `scripts/cct-daemon.sh` (line 2884) where `daemon_metrics` uses `jq -n` with `--arg`/`--argjson` to build structured JSON, gated behind a `json_output` boolean flag.
 
-There is no machine-readable output option. Other commands already implement `--json` flags (`cct-cost.sh` lines 253-389, `cct-daemon.sh` lines 2876-3095), establishing a clear pattern. The project enforces **Bash 3.2 compatibility** — no associative arrays, `readarray`, or `${var,,}`.
+Constraints:
+- Bash 3.2 compatible (no associative arrays, no `${var,,}`)
+- `set -euo pipefail` required
+- `jq` is available as a dependency (already used in daemon, fleet, cost scripts)
+- Script currently has no argument parsing loop — one must be added
+- The three data sections (windows, teams, tasks) each gather data inline while rendering — data collection and rendering are interleaved
 
 ## Decision
 
-Follow the established `--json` pattern from `cct-cost.sh` and `cct-daemon.sh`:
+**Add a `--json` flag to `cct-status.sh`** following the exact pattern from `daemon_metrics`:
 
-1. **Argument parsing**: Add `json_output=false` boolean and a `while [[ $# -gt 0 ]]` / `case` loop at top of `main()`
-2. **Data collection**: Refactor the three collection sections to store results in shell variables. Build JSON arrays incrementally using `jq` per entry
-3. **Output routing**: After collection, check `if [[ "$json_output" == "true" ]]` — assemble final JSON with `jq -n` using `--argjson` for arrays and `--arg` for scalars, then `return 0`
-4. **JSON construction**: Use `jq --arg` / `--argjson` exclusively (never string interpolation). Accumulate array elements, combine with `jq -s '.'`
+1. **Argument parsing**: Add a `while [[ $# -gt 0 ]]` loop at the top (before the header) with `--json` and `--help` flags.
 
-### JSON Schema
+2. **Separate data collection from rendering**: Refactor each of the three sections to first collect data into shell variables, then conditionally output either ANSI-formatted text (default) or JSON. This is the key structural change — the current code interleaves `echo` statements with data parsing.
 
+3. **JSON structure** (via `jq -n`):
 ```json
 {
-  "timestamp": "2026-02-08T20:58:32Z",
-  "version": "0.15.0",
-  "tmux_windows": [
-    { "session": "main", "window": "claude-myteam", "panes": 4, "active": true, "status": "active" }
+  "timestamp": "2026-02-08T22:15:00Z",
+  "windows": [
+    { "name": "claude-build", "session": "main:2", "panes": 3, "active": true }
   ],
   "teams": [
-    { "name": "myteam", "members_count": 3, "members": ["lead", "builder", "tester"] }
+    { "name": "build-team", "members": ["lead", "dev", "tester"], "member_count": 3, "status": "configured" }
   ],
-  "task_lists": [
-    { "team": "myteam", "total": 10, "completed": 7, "in_progress": 2, "pending": 1, "completion_pct": 70 }
-  ],
-  "summary": {
-    "total_windows": 2, "total_teams": 1, "total_tasks": 10, "overall_completion_pct": 70
-  }
+  "tasks": [
+    {
+      "team": "build-team",
+      "total": 10,
+      "completed": 7,
+      "in_progress": 2,
+      "pending": 1,
+      "progress_pct": 70
+    }
+  ]
 }
 ```
 
-### Data Flow
+4. **Build JSON with `jq`**: Use `jq -n --argjson` to compose the output. Collect windows/teams/tasks as JSON arrays in variables, then merge them into the final object. This avoids string interpolation of user data into JSON (per Common Pitfalls in CLAUDE.md).
 
-```
-main("--json")
-  → parse_args() sets json_output=true
-  → collect_tmux_windows() → $windows_json
-  → collect_team_configs() → $teams_json
-  → collect_task_lists() → $tasks_json
-  → if json_output: jq -n assembles final object → stdout → return 0
-  → else: existing dashboard rendering (unchanged)
-```
+5. **`--help` flag**: Add a `show_usage()` function consistent with other scripts (e.g., `cct-logs.sh`).
 
-### Error Handling
-
-- **No tmux running**: `tmux_windows` = empty array `[]`
-- **No `~/.claude/teams/`**: `teams` = empty array `[]`
-- **No `~/.claude/tasks/`**: `task_lists` = empty array `[]`
-- **No jq installed**: `error "jq is required for --json output"` → exit 1
-- All JSON to stdout; all errors to stderr (pipe-safe)
+6. **Exit early**: When `--json` is set, output the JSON and `exit 0` — don't fall through to the ANSI rendering.
 
 ## Alternatives Considered
 
-1. **Structured text (key=value)** — Pros: No jq dependency, simpler / Cons: Can't represent nested data (members list, task breakdowns), no codebase precedent, fragile for consumers
-2. **Separate `status-json` subcommand** — Pros: Clean separation / Cons: Code duplication, inconsistent with `cost --json` and `daemon metrics --json` patterns, more surface area
-3. **YAML output** — Pros: Human-readable / Cons: No `yq` guarantee, no precedent, quoting edge cases in bash
+1. **Separate script (`cct-status-json.sh`)** — Pros: no refactoring of existing script, zero risk to current behavior / Cons: code duplication, two scripts to maintain in sync, inconsistent with project patterns (daemon metrics uses a flag, not a separate script)
+
+2. **Tab-separated / CSV output (`--tsv`)** — Pros: simpler to implement, no jq dependency / Cons: harder to parse nested data (teams with member lists), not as useful for dashboards, `jq` is already a project dependency and used extensively
+
+3. **Keep data collection interleaved, capture ANSI output and strip/parse it** — Pros: minimal refactoring / Cons: fragile, regex-dependent, can't produce structured nested JSON from flat text, bad engineering practice
 
 ## Implementation Plan
 
+- **Files to create**: `scripts/cct-status-test.sh` (new test harness for status command)
 - **Files to modify**:
-  - `scripts/cct-status.sh` — Add `--json` flag parsing, refactor data collection into variables, add JSON output branch with `jq -n`
-- **Files to create**:
-  - `scripts/cct-status-test.sh` — Tests following `cct-daemon-test.sh` patterns (valid JSON, key presence, empty-state, human output unchanged)
-- **package.json** — Add status test to `npm test` runner
-- **Dependencies**: `jq` (already used by cost, daemon, pipeline scripts)
+  - `scripts/cct-status.sh` — add argument parsing, refactor data collection, add JSON output path
+  - `package.json` — add `cct-status-test.sh` to the `test` script chain
+- **Dependencies**: None new (`jq` is already required by daemon, fleet, cost scripts)
 - **Risk areas**:
-  - Bash 3.2: no associative arrays — use string concat or `jq -s '.'`
-  - Existing code mixes computation with display (progress bars built inline) — refactoring must not break human output
-  - `pipefail` + `grep -c` returning 0 matches → use `|| true` guard per project conventions
+  - The tmux data collection (`tmux list-windows`) depends on a live tmux server. In `--json` mode when no tmux is running, the script should output an empty `windows` array rather than erroring. The existing `2>/dev/null || true` handles this, but the refactored code must preserve that behavior.
+  - The `find` + `while read` loops for teams/tasks currently set `HAS_TEAMS`/`HAS_TASKS` booleans — these must work both for the ANSI path (unchanged behavior) and the JSON path (populating arrays).
+  - The `grep -c` in team member counting (line 78) is a known pipefail hazard — must use `|| true` pattern (already does, but verify during refactor).
+  - The task status parsing with `grep -o` + `sed` (line 122) is brittle — for JSON mode, consider using `jq` directly on task files if available, with fallback to existing grep approach for ANSI mode.
 
 ## Validation Criteria
 
-- [ ] `shipwright status --json` produces valid JSON (passes `jq empty`)
-- [ ] `shipwright status --json | jq '.tmux_windows'` returns an array
-- [ ] `shipwright status --json | jq '.teams'` returns an array
-- [ ] `shipwright status --json | jq '.task_lists'` returns an array
-- [ ] `shipwright status --json | jq '.summary'` returns an object with totals
-- [ ] `shipwright status --json` contains no ANSI escape codes
-- [ ] `shipwright status` (without --json) produces identical output to before
-- [ ] Empty state: JSON has empty arrays, not null or error
-- [ ] Missing jq + --json: clear error to stderr, exit 1
-- [ ] `npm test` passes including new status tests
-- [ ] All JSON values use correct types (numbers for counts/percentages, not strings)
+- [ ] `shipwright status --json` outputs valid JSON (parseable by `jq .`)
+- [ ] `shipwright status --json | jq '.windows'` returns an array (possibly empty)
+- [ ] `shipwright status --json | jq '.teams'` returns an array with `name`, `members`, `member_count` fields
+- [ ] `shipwright status --json | jq '.tasks'` returns an array with `total`, `completed`, `in_progress`, `pending`, `progress_pct` fields
+- [ ] `shipwright status` (no flag) produces identical ANSI output to current behavior — zero regression
+- [ ] `shipwright status --help` prints usage information and exits 0
+- [ ] `shipwright status --json` with no tmux server running outputs `{"windows": [], ...}` without error
+- [ ] `shipwright status --json` with no teams/tasks directories outputs empty arrays
+- [ ] All numeric fields in JSON are numbers (not strings) — validated with `jq 'type'`
+- [ ] `npm test` passes with new `cct-status-test.sh` included
+- [ ] Test harness covers: `--json` output structure, empty state, `--help` flag, unknown flag error
