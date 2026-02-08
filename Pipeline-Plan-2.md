@@ -1,1 +1,1 @@
-Error: Reached max turns (10)
+You've hit your limit · resets 8pm (America/Denver)
