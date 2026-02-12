@@ -1,4 +1,4 @@
-The plan is complete. Here's the implementation plan for pipeline dry-run mode:
+The plan file write requires permission. Here's the complete implementation plan:
 
 ---
 
@@ -6,75 +6,55 @@ The plan is complete. Here's the implementation plan for pipeline dry-run mode:
 
 ## Summary
 
-Add a comprehensive `--dry-run` mode to `shipwright pipeline start` that validates the full pipeline configuration, shows what stages would execute, displays per-stage model routing and estimated cost, and exits with code 0 (valid) or non-zero (broken config). The existing `--dry-run` flag and `DRY_RUN` variable already exist (line 158, 303 of `sw-pipeline.sh`) but the current stub at line 5630 just prints "Dry run — no stages will execute" and returns — this plan replaces that with real logic.
-
-## Architecture Decision
-
-**Inline in `sw-pipeline.sh`** rather than a separate module. The dry-run logic needs access to `$PIPELINE_CONFIG`, stage iteration, `$COST_MODEL_RATES`, and model routing — all already in scope. ~150 lines added.
+Enhance the existing `--dry-run` flag in `sw-pipeline.sh` to produce detailed output (stage plan, per-stage model routing, estimated iterations, estimated cost) and validate config/template integrity. Currently the dry-run exit (line 5636-5639) only prints "Dry run — no stages will execute" and returns 0. The enhancement adds a `print_dry_run_summary()` function that walks the loaded pipeline config and produces a structured report.
 
 ## Files to Modify
 
 | File | Action | Purpose |
 |------|--------|---------|
-| `scripts/sw-pipeline.sh` | Modify | Add `dry_run_report()` function; replace stub at line 5630; guard `initialize_state` |
-| `scripts/sw-pipeline-test.sh` | Modify | Expand existing `test_dry_run` + add 4 new dry-run test cases |
+| `scripts/sw-pipeline.sh` | Modify | Add `print_dry_run_summary()` function; wire into dry-run exit block |
+| `scripts/sw-pipeline-test.sh` | Modify | Expand `test_dry_run()` + add 3 new tests |
 
 ## Implementation Steps
 
-### Step 1: Add `dry_run_report()` function (~line 5453)
-- Iterate all stages from `$PIPELINE_CONFIG` using `jq`
-- For each: show ID, enabled/disabled, gate type, model (from `.config.model // defaults.model // $MODEL`), stage-specific config
-- Validate: JSON parse, recognized stage IDs, stage ordering
-- Estimate cost per stage using `$COST_MODEL_RATES` + token heuristics (plan ~15K, build ~25K/iteration, etc.)
-- Return 0 if valid, 1 if broken
+**Step 1** — Add `print_dry_run_summary()` function to `sw-pipeline.sh` (~line 415, after cost tracking vars). It:
+- Reads the already-loaded `$PIPELINE_CONFIG` JSON
+- Iterates stages via `jq -c '.stages[]'` printing a table: stage ID, enabled/disabled, gate type, model (per-stage override or pipeline default), stage config highlights (max_iterations, coverage_min, etc.)
+- Computes estimated cost using token heuristics per stage type and model rates from `$COST_MODEL_RATES` (line 393)
+- Validates config: no enabled stages → error exit 1; invalid JSON → error exit 1; build without test → warning
+- Prints summary footer with total enabled stages, estimated cost, "Config valid/invalid"
 
-### Step 2: Replace dry-run stub (line 5630)
-```bash
-# Before:
-if [[ "$DRY_RUN" == "true" ]]; then
-    info "Dry run — no stages will execute"
-    return 0
-fi
+**Step 2** — Replace the dry-run exit block (lines 5636-5639) to call `print_dry_run_summary` and return its exit code
 
-# After:
-if [[ "$DRY_RUN" == "true" ]]; then
-    dry_run_report
-    return $?
-fi
-```
+**Step 3** — Expand existing `test_dry_run()` (line 742) to also assert output contains stage details, model info, "Estimated cost", and "Config valid"
 
-### Step 3: Guard side effects in `pipeline_start()`
-- Wrap `initialize_state` and existing-pipeline check with `if [[ "$DRY_RUN" != "true" ]]`
-- Skip CI resume branch context restoration in dry-run mode
-- Keep `preflight_checks`, `gh_init`, `load_pipeline_config` (non-destructive, needed for display)
+**Step 4** — Add `test_dry_run_shows_stage_details()` with custom template (build max_iterations=10, test coverage_min=80), asserting those values appear in output
 
-### Step 4: Add 5 test cases to `sw-pipeline-test.sh`
-1. **`test_dry_run`** (modify existing): Assert "Stage Plan", "Cost Estimate", "Dry run passed"
-2. **`test_dry_run_shows_all_stages`**: Autonomous template → all 12 stage IDs in output
-3. **`test_dry_run_shows_cost_estimate`**: Dollar amounts present
-4. **`test_dry_run_invalid_config`**: Broken JSON → non-zero exit
-5. **`test_dry_run_no_side_effects`**: No state file, no artifacts, no branches
+**Step 5** — Add `test_dry_run_cost_estimation()` asserting output contains dollar cost estimate
+
+**Step 6** — Add `test_dry_run_invalid_config()` with all-disabled template, asserting exit code 1 and error message
+
+**Step 7** — Register 3 new test functions in the `tests=()` array (line 823)
 
 ## Task Checklist
 
-- [ ] Task 1: Add `dry_run_report()` function with stage iteration and formatted output
-- [ ] Task 2: Add config validation logic (JSON parse, stage IDs, ordering)
-- [ ] Task 3: Add per-stage cost estimation using `$COST_MODEL_RATES` and token heuristics
-- [ ] Task 4: Replace dry-run stub at line 5630 with call to `dry_run_report`
-- [ ] Task 5: Guard `initialize_state` and pipeline existence check with `DRY_RUN != true`
-- [ ] Task 6: Update existing `test_dry_run` test to verify new output format
-- [ ] Task 7: Add `test_dry_run_shows_all_stages` test case
-- [ ] Task 8: Add `test_dry_run_shows_cost_estimate` test case
-- [ ] Task 9: Add `test_dry_run_invalid_config` test case (broken JSON → non-zero exit)
-- [ ] Task 10: Add `test_dry_run_no_side_effects` test case
-- [ ] Task 11: Run full test suite (`npm test`) and fix any regressions
+- [ ] Task 1: Add `print_dry_run_summary()` function with stage table output
+- [ ] Task 2: Add per-stage cost estimation using token heuristics + model rates
+- [ ] Task 3: Add config validation checks (no enabled stages, invalid JSON)
+- [ ] Task 4: Wire `print_dry_run_summary()` into dry-run exit block
+- [ ] Task 5: Expand existing `test_dry_run()` with new assertions
+- [ ] Task 6: Add `test_dry_run_shows_stage_details()` test
+- [ ] Task 7: Add `test_dry_run_cost_estimation()` test
+- [ ] Task 8: Add `test_dry_run_invalid_config()` test (exit code 1)
+- [ ] Task 9: Register new tests in `tests=()` array
+- [ ] Task 10: Run `./scripts/sw-pipeline-test.sh` — all 18 tests pass
 
 ## Testing Approach
 
-1. **Unit-level**: Each test runs real `sw-pipeline.sh` as subprocess with mock environment
-2. **Negative testing**: Malformed JSON → validates non-zero exit
-3. **Side-effect testing**: No state files, artifacts, or branches created
-4. **Full regression**: `npm test` (all 22 suites)
+1. Each new test uses existing mock environment and invokes the real pipeline script (no logic reimplementation)
+2. Existing `test_dry_run` is expanded, not replaced — backwards compatibility preserved
+3. Negative test creates deliberately broken template → verifies non-zero exit
+4. Full suite run ensures no regressions in the other 14 tests
 
 ## Definition of Done
 
@@ -82,6 +62,5 @@ fi
 - [ ] Shows: stages, models per stage, estimated iterations, estimated cost
 - [ ] Validates: config loading, template selection, stage ordering
 - [ ] Exit code 0 if valid, non-zero if config is broken
-- [ ] No side effects (no state writes, no branches, no API calls)
-- [ ] 5 dry-run tests passing + all 22 existing suites pass
-- [ ] Bash 3.2 compatible
+- [ ] All 18 pipeline tests pass (15 existing + 3 new)
+- [ ] Bash 3.2 compatible, follows project conventions
