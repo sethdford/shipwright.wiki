@@ -1,90 +1,120 @@
-Let me write the plan directly. Here's the implementation plan:
+The plan file is in a protected directory. Let me present the plan directly here instead.
 
 ---
 
-## Implementation Plan: Add Dashboard Authentication (GitHub OAuth) — Issue #15
+# Implementation Plan: Dashboard Authentication (GitHub OAuth) — Issue #15
 
-### Key Finding
+## Analysis Summary
 
-The OAuth flow is **already 90% implemented** in `dashboard/server.ts`. The existing code includes: OAuth redirect, callback/token exchange, session cookies, auth gate, login page, PAT fallback, logout, and `/api/me`. This plan focuses on the **security gaps and missing features**.
+After thorough codebase exploration, the **OAuth authentication flow already exists** in `dashboard/server.ts`. The server has:
 
----
+- **OAuth config** (lines 33-41): `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET`, `DASHBOARD_REPO`
+- **Session management** (lines 173-254): In-memory Map + file-backed persistence, `fleet_session` cookie (HttpOnly, SameSite=Lax)
+- **Auth mode detection** (lines 356-367): OAuth / PAT / None modes
+- **Public routes** (lines 370-385): `/login`, `/auth/*`, `/api/health`, connect endpoints
+- **Auth gate** (lines 2188-2202): Redirects unauthenticated users to `/login`
+- **OAuth handlers** (lines 1921-2003): `/auth/github` redirect, `/auth/callback` token exchange, `/auth/logout`
+- **PAT fallback** (lines 2005-2064): Username-based login using server PAT
+- **Login page** (lines 387-510): Styled login UI with OAuth button and PAT form
+- **WebSocket auth** (line 2194): Rejects unauthenticated WS upgrades
 
-### Files to Modify
+### Gaps to Close
 
-| File | Action | Purpose |
-|------|--------|---------|
-| `dashboard/server.ts` | Modify | Add CSRF state param, developer auto-registration, secure cookie flag, heartbeat identity validation, admin vs. write distinction |
-| `dashboard/server-auth-test.ts` | Create | Unit tests for auth flow |
-
----
-
-### Implementation Steps
-
-**Step 1: Add OAuth CSRF `state` parameter protection**
-- In `handleAuthGitHub()` (line 1922): Generate a random `state` token using `crypto.randomUUID()`, store it in a short-lived map with a 10-minute TTL
-- Add `state` to the OAuth authorize URL params
-- In `handleAuthCallback()` (line 1939): Validate the `state` parameter matches the stored value before exchanging the code
-
-**Step 2: Add `Secure` flag to session cookies in production**
-- In `sessionCookie()` (line 214): Detect if running behind HTTPS (check `DASHBOARD_SECURE` env var or default to true when `NODE_ENV=production`) and add `Secure` flag conditionally
-- Update `clearSessionCookie()` (line 218) to match
-
-**Step 3: Distinguish admin vs. write permission**
-- In `handleAuthCallback()` (line 1958-1959): Set `isAdmin` to `true` only for "admin" and "maintain" permissions. Users with "write"/"push" permission still get access but `isAdmin = false`
-- Same change in `handlePatLogin()` (line 2019-2020)
-- Update `ALLOWED_PERMISSIONS` (line 41) to include "maintain"
-
-**Step 4: Developer auto-registration on first OAuth login**
-- After session creation in `handleAuthCallback()` (after line 1974): Register the user in the developer registry if not already present
-- Create a `registerOAuthDeveloper(username, avatarUrl)` helper that adds an entry to `developerRegistry` with `developer_id` set to the GitHub username, `machine_name` as "dashboard", and a current heartbeat timestamp
-- Same logic in `handlePatLogin()` after session creation
-
-**Step 5: Heartbeat endpoint validates developer identity**
-- In the `/api/connect/heartbeat` handler (line 3764): When auth is enabled, check if the request has a valid session cookie. If it does, verify the `developer_id` in the body matches the session's `githubUser`
-- Allow existing invite-token auth as fallback for CLI-based heartbeats (which don't have browser sessions)
-- This means heartbeats can be authenticated via either: (a) session cookie (dashboard), or (b) invite token (CLI)
-
-**Step 6: Write auth tests**
-- Create `dashboard/server-auth-test.ts` with Bun test runner
-- Test cases: OAuth state generation/validation, session creation/expiry, cookie flags, public vs. protected route access, developer auto-registration, admin vs. write distinction, heartbeat identity validation
+1. **CSRF protection**: No `state` parameter in OAuth flow
+2. **Developer auto-registration**: OAuth callback doesn't register user in developer registry
+3. **Session-authenticated heartbeats**: Heartbeat endpoint doesn't validate dashboard sessions
+4. **Frontend auth awareness**: `app.js` has no user menu, logout, or session display
+5. **OAuth error handling**: Callback doesn't handle `error` parameter (user denies consent)
+6. **Secure cookie**: Cookie lacks `Secure` flag when running over HTTPS
 
 ---
 
-### Task Checklist
+## Files to Modify
 
-- [ ] Task 1: Add OAuth `state` parameter to `/auth/github` redirect and validate in `/auth/callback` (CSRF protection)
-- [ ] Task 2: Add `Secure` cookie flag when serving over HTTPS (env-controlled)
-- [ ] Task 3: Distinguish admin (admin/maintain) vs. collaborator (write/push) permissions — both get access, only admin gets `isAdmin: true`
-- [ ] Task 4: Auto-register developers in the registry on first OAuth/PAT login
-- [ ] Task 5: Validate developer identity on heartbeat endpoint when auth is enabled
-- [ ] Task 6: Add `ALLOWED_PERMISSIONS` to include "maintain" and "push" for access (keep admin distinction separate)
-- [ ] Task 7: Write unit tests for the auth flow
-- [ ] Task 8: Update `/api/me` to return admin vs. collaborator role info
-- [ ] Task 9: Run existing test suite to ensure no regressions
+| # | File | Action | Purpose |
+|---|------|--------|---------|
+| 1 | `dashboard/server.ts` | Modify | CSRF state, developer auto-registration, heartbeat session validation, secure cookie, OAuth error handling, `/api/session` endpoint |
+| 2 | `dashboard/public/app.js` | Modify | User session display, logout, auth-aware UI |
+| 3 | `dashboard/public/index.html` | Modify | User menu in header |
+| 4 | `dashboard/public/styles.css` | Modify | User menu styles |
 
 ---
 
-### Testing Approach
+## Implementation Steps
 
-1. **Unit tests** (`dashboard/server-auth-test.ts`): Test OAuth state generation/validation, session lifecycle, cookie flags, route protection, developer registration, permission mapping
-2. **Existing test suite**: Run `npm test` to verify no regressions in the 22 existing test suites
-3. **Manual verification**: Set `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET`, `DASHBOARD_REPO` env vars and test the full OAuth flow in a browser
+### Step 1: Add CSRF `state` parameter to OAuth flow
+- Add `Map<string, number>` for pending OAuth states (state → expiry)
+- In `handleAuthGitHub()`: generate random `state`, store with 10-min TTL, include in GitHub authorize URL
+- In `handleAuthCallback()`: validate `state` matches, delete after use
+
+### Step 2: Handle OAuth error responses
+- In `handleAuthCallback()`, check for `error` query parameter before `code`
+- Redirect to `/login` with error message when GitHub returns an error
+
+### Step 3: Auto-register developer on first OAuth/PAT login
+- After session creation in `handleAuthCallback()` and `handlePatLogin()`, add user to `developerRegistry`
+- Use `developer_id: username`, `machine_name: "dashboard"`, `platform: "web"`
+
+### Step 4: Add `Secure` cookie flag for HTTPS
+- Check `process.env.DASHBOARD_SECURE === "true"` 
+- Append `; Secure` to cookie string when appropriate
+
+### Step 5: Add session-based identity to heartbeat endpoint
+- When auth is enabled and `fleet_session` cookie is present, extract session
+- Enrich heartbeat with authenticated `githubUser` from session
+- CLI heartbeats without cookies continue to work via invite-token path
+
+### Step 6: Add `GET /api/session` endpoint
+- Protected route returning `{ user, avatarUrl, isAdmin }` from current session
+- Lets frontend display user info
+
+### Step 7: Add user menu to frontend
+- `index.html`: Add `<div id="user-menu">` in header
+- `styles.css`: Avatar circle, dropdown, logout link styles
+- `app.js`: Fetch `/api/session` on load, populate menu, logout handler
+
+### Step 8: Add test coverage
+- New `scripts/sw-dashboard-test.sh` following bash test harness conventions
+- Register in `package.json`
 
 ---
 
-### Definition of Done
+## Task Checklist
 
-- [ ] OAuth flow includes CSRF `state` parameter validation
-- [ ] Session cookies include `Secure` flag when configured for HTTPS
-- [ ] Public routes (`/login`, `/auth/callback`, `/api/health`) work without authentication
-- [ ] All other routes redirect to `/login` when no session exists
-- [ ] First-time OAuth login auto-registers developer in registry
-- [ ] Admin flag correctly distinguishes admin/maintain from write/push permissions
-- [ ] Heartbeat endpoint validates developer identity against session when auth is enabled
-- [ ] All existing tests pass (`npm test`)
-- [ ] New auth-specific tests pass
+- [ ] Task 1: Add CSRF `state` parameter to OAuth redirect and validate on callback
+- [ ] Task 2: Handle OAuth `error` responses in callback
+- [ ] Task 3: Auto-register developer in registry on successful OAuth/PAT login
+- [ ] Task 4: Add `Secure` cookie flag when serving over HTTPS
+- [ ] Task 5: Add session-based identity enrichment to heartbeat endpoint
+- [ ] Task 6: Add `GET /api/session` endpoint
+- [ ] Task 7: Add user menu HTML to `index.html` header
+- [ ] Task 8: Add user menu CSS styles to `styles.css`
+- [ ] Task 9: Add auth-aware JavaScript to `app.js`
+- [ ] Task 10: Add `sw-dashboard-test.sh` with auth test coverage
+- [ ] Task 11: Register new test in `package.json`
+- [ ] Task 12: Run all existing tests to verify no regressions
 
 ---
 
-Shall I proceed with the implementation? The changes are concentrated in a single file (`dashboard/server.ts`) plus a new test file, making this well-suited for sequential work rather than a team.
+## Testing Approach
+
+**Unit Tests** (`sw-dashboard-test.sh`): OAuth state generation/validation, session creation/expiry, developer auto-registration, heartbeat identity enrichment, public vs protected route classification.
+
+**Manual E2E**: Full OAuth flow with real GitHub app, PAT mode, no-auth mode, WebSocket auth rejection.
+
+**Regression**: `npm test` — all 22 existing suites pass.
+
+---
+
+## Definition of Done
+
+- [ ] CSRF state parameter in OAuth redirect, validated on callback
+- [ ] OAuth error responses handled gracefully
+- [ ] Developer auto-registered on first login
+- [ ] Session cookie includes `Secure` flag when appropriate
+- [ ] Heartbeat endpoint enriches identity from session
+- [ ] `GET /api/session` endpoint works
+- [ ] Frontend displays user menu with avatar, username, logout
+- [ ] New test suite passes
+- [ ] All 22 existing test suites pass
+- [ ] No OWASP Top 10 vulnerabilities introduced
