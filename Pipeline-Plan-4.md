@@ -1,59 +1,70 @@
-Now I have all the context I need. Let me write the implementation plan.
+The plan has been developed. Here's the implementation plan for **adding `--json` output flag to `shipwright status`**:
 
-## Implementation Plan: Add `--json` flag to `shipwright status`
+---
 
-### Files to Modify
+## Files to Modify
 
-| File | Action | Purpose |
-|------|--------|---------|
-| `scripts/sw-status.sh` | Modify | Add `--json` flag parsing, refactor data collection into functions, emit JSON or human-readable output |
-| `scripts/sw-status-test.sh` | Create | Test suite for status command with JSON and human-readable output |
-| `scripts/sw` | Modify | Update help text for `status` command to mention `--json` |
-| `package.json` | Modify | Register new test suite in npm test script |
+| # | File | Action | Purpose |
+|---|------|--------|---------|
+| 1 | `scripts/sw-status.sh` | **Modify** | Add `--json` flag, JSON collection, `jq` output |
+| 2 | `scripts/sw-status-test.sh` | **Create** | Test suite with mock environment |
+| 3 | `completions/shipwright.bash` | **Modify** | Bash tab completion for `--json` |
+| 4 | `completions/_shipwright` | **Modify** | Zsh tab completion for `--json` |
+| 5 | `completions/shipwright.fish` | **Modify** | Fish tab completion for `--json` |
+| 6 | `package.json` | **Modify** | Register test suite |
 
-### Implementation Steps
+## Architecture Decision: Separate Code Path (Early Exit)
 
-**1. Restructure `sw-status.sh` to separate data collection from rendering**
+Following the pattern from `sw-cost.sh:550-670` and `sw-daemon.sh:5119-5300`, the `--json` flag triggers an **entirely separate code path** that collects data, builds JSON via `jq -n`, and exits before the display code runs. The existing 600-line display code remains **completely untouched** — zero regression risk.
 
-The current script interleaves data-gathering (tmux queries, JSON reads, curl calls) with `echo` statements. The plan is to:
+## JSON Schema
 
-- Add argument parsing at the top (`--json` flag, `--help`)
-- Wrap each section's data collection into functions that populate variables
-- Gate all `echo` output behind an `if [[ "$JSON_OUTPUT" != "true" ]]` check
-- At the end, if `--json`, build a single JSON object with `jq -n` and output it
-
-**2. Add argument parsing block** (after the compat.sh source, before the Header)
-
-```bash
-JSON_OUTPUT=false
-while [[ $# -gt 0 ]]; do
-    case "$1" in
-        --json)  JSON_OUTPUT=true; shift ;;
-        --help|-h|help) show_help; exit 0 ;;
-        *)       shift ;;
-    esac
-done
+```json
+{
+  "version": "1.10.0",
+  "timestamp": "2026-02-12T...",
+  "tmux_windows": [...],
+  "teams": [...],
+  "task_lists": [...],
+  "daemon": { "running": bool, "pid": N, "active_jobs": [...], "queued": [...], "recent_completions": [...] },
+  "issue_tracker": { "provider": "linear", "url": null },
+  "heartbeats": [...],
+  "remote_machines": [...],
+  "connected_developers": { "reachable": bool, "total_online": N, "developers": [...] }
+}
 ```
 
-**3. Refactor into data-collection functions**
+Empty/missing sections use `null` or `[]`.
 
-Create these functions that populate result variables without printing:
-- `collect_tmux_windows` → populates `WINDOWS_JSON` (array of `{name, session_window, pane_count, active}`)
-- `collect_team_configs` → populates `TEAMS_JSON` (array of `{name, members, member_names}`)
-- `collect_task_lists` → populates `TASKS_JSON` (array of `{team, total, completed, in_progress, pending, pct}`)
-- `collect_daemon_pipelines` → populates `DAEMON_JSON` (object with `running, pid, uptime_s, active_jobs[], queued[], completed[], recent_activity[]`)
-- `collect_issue_tracker` → populates `TRACKER_JSON` (object with `provider, url`)
-- `collect_heartbeats` → populates `HEARTBEATS_JSON` (array of `{job_id, pid, alive, stage, issue, iteration, activity, updated_at, age_s, memory_mb}`)
-- `collect_remote_machines` → populates `MACHINES_JSON` (array of `{name, host, cores, memory_gb, max_workers}`)
-- `collect_connected_developers` → populates `DEVELOPERS_JSON` (object with `reachable, dashboard_url, total_online, developers[]`)
+## Task Checklist (15 tasks)
 
-**4. Human-readable rendering functions**
+- [ ] Task 1: Add `--json` flag parsing to `sw-status.sh`
+- [ ] Task 2: JSON collection for tmux windows
+- [ ] Task 3: JSON collection for team configs
+- [ ] Task 4: JSON collection for task lists
+- [ ] Task 5: JSON collection for daemon pipelines (active, queued, completions)
+- [ ] Task 6: JSON collection for issue tracker
+- [ ] Task 7: JSON collection for heartbeats
+- [ ] Task 8: JSON collection for remote machines
+- [ ] Task 9: JSON collection for connected developers
+- [ ] Task 10: Assemble final JSON with `jq -n` and exit
+- [ ] Task 11: Update bash completions
+- [ ] Task 12: Update zsh completions
+- [ ] Task 13: Update fish completions
+- [ ] Task 14: Create `sw-status-test.sh` (mock env, 10+ test cases)
+- [ ] Task 15: Register test in `package.json`
 
-Move existing echo-based rendering into `render_*` functions that are only called when `JSON_OUTPUT` is false. This preserves 100% of current output behavior.
+## Definition of Done
 
-**5. JSON output assembly**
-
-When `JSON_OUTPUT` is true, assemble all collected data into a single JSON object:
+- `shipwright status` unchanged (no regression)
+- `shipwright status --json` outputs valid, ANSI-free JSON
+- All 8 dashboard sections represented in JSON
+- Empty state produces valid JSON with nulls/empty arrays
+- `jq` required check with clear error message
+- Tab completions for bash/zsh/fish
+- Test suite passes, registered in `package.json`
+- Bash 3.2 compatible, `set -euo pipefail`
+collected data into a single JSON object:
 
 ```bash
 if [[ "$JSON_OUTPUT" == "true" ]]; then
