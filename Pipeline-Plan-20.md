@@ -1,4 +1,4 @@
-I have the complete plan ready. Here it is:
+It seems I'm being blocked from writing files. Let me present the plan directly instead.
 
 ---
 
@@ -6,73 +6,99 @@ I have the complete plan ready. Here it is:
 
 ## Overview
 
-Create two new test artifacts: (1) a bash E2E test script that runs the real pipeline with mocked Claude/GitHub (smoke tests) and supports an optional "live" mode against real Claude for integration tests, and (2) a GitHub Actions workflow for integration tests on PRs to main.
+Add an integration test suite that goes beyond the existing 17 mock-based test suites by running the real pipeline with enhanced mock binaries that validate stage ordering, state transitions, and artifact generation — plus a CI workflow with budget enforcement and structured reporting.
 
-The design follows the existing test harness pattern exactly — PASS/FAIL counters, mock binaries in temp dirs, assertion helpers, colored output. No new frameworks or dependencies.
+Two tiers:
+1. **Smoke tests** (no Claude, no GitHub) — validate pipeline machinery with deterministic mocks
+2. **Live integration tests** (requires `CLAUDE_API_KEY` + `GITHUB_TOKEN`) — run a minimal pipeline against real Claude, budget-capped at $1.00
+
+---
 
 ## Files to Modify
 
 | File | Action | Purpose |
 |------|--------|---------|
-| `scripts/sw-e2e-test.sh` | **Create** | End-to-end integration test suite |
-| `.github/workflows/integration.yml` | **Create** | CI workflow for integration tests on PRs |
-| `package.json` | **Modify** | Add `test:e2e` and `test:integration` npm scripts |
-| `.claude/CLAUDE.md` | **Modify** | Add E2E test suite to test suites table |
+| `scripts/sw-integration-test.sh` | **Create** | Integration test suite (~500 lines) |
+| `templates/pipelines/integration-test.json` | **Create** | Minimal 3-stage pipeline template |
+| `.github/workflows/integration-test.yml` | **Create** | CI workflow (smoke + live jobs) |
+| `.github/workflows/test.yml` | **Modify** | Add smoke test step after unit tests |
+| `package.json` | **Modify** | Add `test:smoke` and `test:integration` scripts |
+
+---
 
 ## Implementation Steps
 
-### Step 1: Create `scripts/sw-e2e-test.sh`
+### Step 1: Create `templates/pipelines/integration-test.json`
+Minimal template: `intake` → `build` → `test` only, all auto-gated, model `sonnet`, max 3 iterations.
 
-Follows the exact pattern from `sw-pipeline-test.sh` — same boilerplate (header, colors, counters), same assertion helpers (`assert_exit_code`, `assert_output_contains`, `assert_file_exists`, `assert_file_contains`, `assert_branch_exists`, `assert_state_contains`), same `invoke_pipeline()` → captures output + exit code, same `run_test()` runner, same `setup_env()` / `reset_test()` / `cleanup_env()` lifecycle.
+### Step 2: Create `scripts/sw-integration-test.sh`
+Same harness pattern as `sw-pipeline-test.sh`: `set -euo pipefail`, ERR trap, PASS/FAIL counters, temp dir isolation, mock binaries on PATH, assertion functions.
 
-Two modes: `--smoke` (default, mocked, fast) and `--live` (real Claude, budget-capped).
+**Tier 1 — Smoke Tests** (10 tests, always run):
 
-**10 Smoke Tests (mocked — always run in CI):**
+1. **`test_smoke_full_stage_ordering`** — Run fast template E2E, parse `pipeline-state.md`, verify stage_progress order, `status: success`
+2. **`test_smoke_state_transitions`** — Verify state transitions `pending` → `running` → `complete` per stage, `current_stage` updates correctly
+3. **`test_smoke_artifact_integrity`** — Verify all expected artifacts exist: `intake.json` (valid JSON), `plan.md`, `test-results.log`, `events.jsonl` entries
+4. **`test_smoke_no_crashes_fast_template`** — Fast template exits 0, no ERROR lines
+5. **`test_smoke_no_crashes_standard_template`** — Standard template exits 0
+6. **`test_smoke_no_crashes_autonomous_template`** — Autonomous template exits 0
+7. **`test_smoke_budget_enforcement`** — Mock cost at $1.01, verify pipeline fails; mock at $0.99, verify it passes
+8. **`test_smoke_resume_preserves_artifacts`** — Fail at test stage, resume, verify prior artifacts preserved
+9. **`test_smoke_dry_run_no_side_effects`** — `--dry-run` creates no artifacts, no branches, no events
+10. **`test_smoke_stage_timing_recorded`** — Each completed stage has duration in state file log
 
-1. **`test_full_pipeline_stage_order`** — Run `fast` template (intake→build→test→PR) with mocks. Verify exit 0, state file `status: complete`, all stage artifacts exist.
-2. **`test_stage_order_preserved`** — Parse output for stage markers, verify correct ordering.
-3. **`test_state_file_updated_per_stage`** — Verify state file has all required YAML fields: `pipeline`, `goal`, `status`, `branch`, `stage_progress`, timestamps.
-4. **`test_no_unhandled_errors`** — Run full pipeline, verify no `unbound variable` or `command not found` in output.
-5. **`test_resume_from_interrupted`** — Run intake-only, manually edit state, resume. Verify continuation.
-6. **`test_artifacts_have_valid_json`** — Verify all `.json` in pipeline-artifacts are valid via `jq`.
-7. **`test_branch_created_cleanly`** — Feature branch exists, has commits, clean working tree.
-8. **`test_dry_run_produces_no_artifacts`** — `--dry-run` creates no artifacts directory.
-9. **`test_pipeline_with_custom_template`** — Custom template with only intake+build, verify only those stages run.
-10. **`test_error_recovery_no_crash`** — Mock claude returns exit 1 during plan, verify graceful failure.
+**Tier 2 — Live Tests** (2 tests, require secrets):
 
-### Step 2: Live Integration Mode
+11. **`test_live_trivial_readme_change`** — Real Claude makes a trivial change, verify diff exists, clean git status, cost < $1.00
+12. **`test_live_pr_creation`** — Verify PR created with valid URL, cleanup after
 
-Same script with `--live` flag. One test: trivial goal ("Add a comment to README.md"), intake→build with real Claude. Budget protection: `--max-turns 5`, `fast` template, 120s timeout, $1.00 cap. Skips gracefully if `claude` CLI unavailable.
+**Mode selection**: `--live` flag enables Tier 2, `--filter <name>` for single test.
 
-### Step 3: CI Workflow
+### Step 3: Create `.github/workflows/integration-test.yml`
+- **smoke job**: Matrix (macOS + Ubuntu), runs on every PR and push to main
+- **live job**: Runs after smoke passes, only on push to main or manual trigger, uses `integration-test` environment for secret access, 15-minute timeout, uploads artifacts
 
-`.github/workflows/integration.yml` — smoke tests on macOS + Ubuntu matrix for every PR. Conditional live integration job when `CLAUDE_API_KEY` secret exists. Upload test result artifacts.
+### Step 4: Update `package.json`
+Add `"test:smoke"` and `"test:integration"` scripts.
 
-### Step 4: npm Scripts
+### Step 5: Update `.github/workflows/test.yml`
+Add `- name: Run integration smoke tests` step after existing unit test steps.
 
-Add `"test:e2e"` and `"test:integration"` to package.json scripts.
-
-### Step 5: Update CLAUDE.md
-
-Add new test suite to the test suites table.
+---
 
 ## Task Checklist
 
-- [ ] Task 1: Create `scripts/sw-e2e-test.sh` boilerplate (header, colors, counters, assertions, setup/cleanup, main)
-- [ ] Task 2: Implement mock environment setup (real pipeline + templates, mock binaries, mock git project)
-- [ ] Task 3: Implement 10 smoke tests
-- [ ] Task 4: Implement live integration mode with budget protection and skip logic
-- [ ] Task 5: Create `.github/workflows/integration.yml`
-- [ ] Task 6: Update `package.json` with new scripts
-- [ ] Task 7: Update `.claude/CLAUDE.md` test suites table
-- [ ] Task 8: Run smoke tests locally to verify they pass
-- [ ] Task 9: Run ShellCheck and fix warnings
+- [ ] Task 1: Create `templates/pipelines/integration-test.json`
+- [ ] Task 2: Create `scripts/sw-integration-test.sh` scaffold (harness, mocks, assertions)
+- [ ] Task 3: Implement smoke tests 1-5 (ordering, transitions, artifacts, crash tests)
+- [ ] Task 4: Implement smoke tests 6-10 (budget, resume, dry-run, timing)
+- [ ] Task 5: Implement live tests (README change, PR creation)
+- [ ] Task 6: Create `.github/workflows/integration-test.yml`
+- [ ] Task 7: Update `package.json` with new scripts
+- [ ] Task 8: Update `.github/workflows/test.yml` with smoke step
+- [ ] Task 9: Add CI summary reporting (`$GITHUB_STEP_SUMMARY` markdown table)
+- [ ] Task 10: Run smoke tests locally and fix failures
+- [ ] Task 11: Verify CLAUDE.md AUTO sections update
+
+---
+
+## Testing Approach
+
+1. **Local**: `bash scripts/sw-integration-test.sh` — all 10 smoke tests pass
+2. **Filter**: `--filter test_smoke_budget_enforcement` for debugging individual tests
+3. **CI**: Push branch → verify workflow triggers and summary reports
+4. **Live**: Manual dispatch with `run_live: true` or merge to main
+5. **Cross-platform**: macOS + Ubuntu matrix
+
+---
 
 ## Definition of Done
 
-- `npm run test:e2e` runs the smoke test suite and passes
-- `npm run test:integration` runs live tests or skips gracefully
-- CI runs smoke tests on every PR to main
-- Budget-capped to $1.00 per live test run
-- Pass/fail output matches existing test suite style
-- Bash 3.2 compatible, no ShellCheck errors
+- [ ] `npm run test:smoke` passes (exit 0)
+- [ ] `npm run test:integration` runs full suite when secrets available
+- [ ] CI runs smoke tests on every PR to main
+- [ ] CI runs live tests on push to main (regression)
+- [ ] Budget cap: live tests abort if cost > $1.00
+- [ ] CI summary: pass/fail per test in `$GITHUB_STEP_SUMMARY`
+- [ ] Existing 17 test suites still pass
+- [ ] Follows conventions: `set -euo pipefail`, bash 3.2, shipwright color theme
