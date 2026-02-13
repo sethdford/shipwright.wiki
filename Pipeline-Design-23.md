@@ -1,197 +1,114 @@
-The pipeline artifacts directory is also restricted. Here's the complete ADR:
 
----
 
 # Design: Add webhook receiver for instant issue processing
 
 ## Context
 
-Shipwright's daemon (`sw-daemon.sh`) polls GitHub for issues every 30–60 seconds via `daemon_poll_issues()`. This introduces up to 60 seconds of latency between a user labeling an issue and the pipeline starting. GitHub supports webhook delivery for `issues.labeled` events, enabling sub-second notification.
+The Shipwright daemon (`scripts/sw-daemon.sh`) currently discovers new issues via a poll loop that runs every 30–60 seconds. For teams that want near-instant pipeline kickoff when an issue is labeled, this latency is unnecessarily high. GitHub supports webhook delivery for `issues.labeled` events, which can notify the system in under a second.
 
-**Constraints:**
-- The dashboard server (`dashboard/server.ts`, Bun) already serves HTTP at port 8767 with an existing `/api/webhook/ci` endpoint (line 4074) — this is the natural home for webhook reception.
-- The daemon is a bash process with no HTTP server. Communication between dashboard and daemon must use the filesystem (established pattern: `daemon-pause.flag` at `sw-daemon.sh:3272`, `daemon.shutdown` at line 188, `daemon-state.json`).
-- All bash must be Bash 3.2 compatible (`set -euo pipefail`, no associative arrays, no `readarray`).
-- Atomic file writes required (write to tmp + `mv`).
-- The daemon's poll loop already sleeps in 1-second intervals (`sw-daemon.sh:4197–4202`), providing a natural hook point for trigger file detection.
+**Constraints from the codebase:**
+- The daemon is pure bash (Bash 3.2 compatible — no associative arrays, no `readarray`, no `${var,,}`)
+- The dashboard server (`dashboard/server.ts`) is Bun/TypeScript and already handles HTTP routes, WebSocket connections, and file-based state
+- Inter-component communication uses file-based protocols (JSONL event logs, heartbeat files, checkpoint files) — not sockets or IPC
+- All scripts use `set -euo pipefail`, atomic file writes (tmp + `mv`), and `jq --arg` for JSON
+- Polling must remain as fallback — webhooks are opt-in, not required
 
 ## Decision
 
-### Approach: Filesystem trigger files bridging dashboard → daemon
+**File-based queue bridging webhook HTTP to daemon bash loop.**
 
-The dashboard receives GitHub webhooks, validates HMAC-SHA256 signatures, and writes trigger files to `~/.shipwright/webhook-triggers/`. The daemon detects these files during its 1-second sleep loop and runs an immediate poll cycle.
-
-### Data Flow
+### Data flow
 
 ```
-GitHub ──POST──▶ dashboard:8767/api/webhook/github
-                  │
-                  ├─ Validate X-Hub-Signature-256 (HMAC-SHA256)
-                  ├─ Filter: only issues.labeled matching watch_label
-                  ├─ Write trigger: ~/.shipwright/webhook-triggers/<issue>.json
-                  ├─ Log delivery: ~/.shipwright/webhook-deliveries.jsonl
-                  └─ Broadcast to WS clients
-                  │
-daemon poll loop ─┘
-  (every 1s sleep tick)
-    ├─ Check ~/.shipwright/webhook-triggers/ for files
-    ├─ Remove trigger files (consume)
-    └─ Call daemon_poll_issues (immediate cycle)
+GitHub ──POST──▶ dashboard/server.ts:/api/webhook/github
+                   │
+                   ├─ Verify HMAC-SHA256 (X-Hub-Signature-256)
+                   ├─ Check event=issues, action=labeled, label matches watch_label
+                   ├─ Append issue JSON to ~/.shipwright/webhook-queue.jsonl (atomic write)
+                   ├─ Log delivery to ~/.shipwright/webhook-deliveries.jsonl
+                   └─ Return 202 Accepted
+                   
+daemon poll loop (each iteration, BEFORE polling GitHub API):
+                   │
+                   ├─ daemon_check_webhook_queue()
+                   │    ├─ Atomic rename: webhook-queue.jsonl → webhook-queue.jsonl.processing
+                   │    ├─ Read each line, extract issue number + metadata
+                   │    ├─ Enqueue via existing daemon_enqueue_issue() path
+                   │    ├─ emit_event for each processed webhook delivery
+                   │    └─ Delete .processing file
+                   └─ daemon_poll_issues() (existing — unchanged, serves as fallback)
 ```
 
-### HMAC-SHA256 Validation (`server.ts`)
+### Key design choices
 
-Uses Web Crypto API (built into Bun). Constant-time comparison via Bun's built-in crypto. No external dependencies. Reads `X-Hub-Signature-256` header, computes HMAC-SHA256 of the raw request body with the configured secret, and rejects with 401 on mismatch.
+1. **JSONL queue file** (`~/.shipwright/webhook-queue.jsonl`): One JSON object per line. The daemon atomically renames to `.processing` before reading, so concurrent webhook writes don't race with reads. This follows the same pattern used by `events.jsonl` and heartbeat files throughout the codebase.
 
-### Trigger File Format (`~/.shipwright/webhook-triggers/<issue>.json`)
+2. **HMAC-SHA256 verification**: The webhook secret is stored in `.claude/daemon-config.json` under `webhook.secret`. The dashboard reads it at startup. Verification uses Bun's Web Crypto API (`crypto.subtle.importKey` + `crypto.subtle.sign` + `timingSafeEqual`). Invalid signatures get `401 Unauthorized` — no information leakage.
 
-```json
-{
-  "issue_number": 42,
-  "repo": "owner/repo",
-  "label": "ready-to-build",
-  "timestamp": "2026-02-11T22:00:00Z",
-  "delivery_id": "abc-123"
-}
-```
+3. **Webhook auto-setup** (`daemon init --webhook --url <url>`): Generates secret via `openssl rand -hex 32`, writes to config, creates the GitHub webhook via `gh api repos/{owner}/{repo}/hooks` with the `issues` event. This keeps setup to a single command.
 
-Atomic writes: write to `.tmp` then `mv`. One file per issue to deduplicate rapid re-labels.
+4. **Polling remains unchanged**: `daemon_check_webhook_queue()` is called at the top of `daemon_poll_loop`, before `daemon_poll_issues`. If the queue is empty or missing, it's a no-op (zero overhead). Polling still runs on schedule as fallback, handling cases where the webhook endpoint is unreachable.
 
-### Daemon Trigger Detection (`sw-daemon.sh`)
+5. **Delivery stats** via `GET /api/webhook/status`: Reads `~/.shipwright/webhook-deliveries.jsonl` to report total deliveries, last delivery timestamp, average processing latency, recent 10 entries, and 24h error count. Dashboard UI polls this endpoint periodically.
 
-New function `daemon_check_webhook_triggers()` called inside the 1-second sleep loop (between lines 4199–4201). Checks `~/.shipwright/webhook-triggers/` for JSON files, logs each trigger, removes the files, and calls `daemon_poll_issues` if any were found.
+6. **Idempotency**: The daemon already deduplicates issues by number (won't re-enqueue an issue that's in-progress or completed). Webhook + poll delivering the same issue simultaneously is safe.
 
-The existing sleep loop becomes:
+### Error handling
 
-```bash
-local i=0
-while [[ $i -lt $effective_interval ]] && [[ ! -f "$SHUTDOWN_FLAG" ]]; do
-    sleep 1
-    daemon_check_webhook_triggers || true
-    i=$((i + 1))
-done
-```
-
-~0ms overhead per tick when no triggers exist (directory check + early return).
-
-### Webhook Setup CLI (`daemon init --webhook`)
-
-New `daemon_init_webhook()` function: generates secret via `openssl rand -hex 32`, writes to `daemon-config.json` under `webhook.secret`, creates GitHub webhook via `gh api repos/{owner}/{repo}/hooks` with `issues` event scope, writes `webhook.dashboard_url` to config.
-
-### Config Schema Addition
-
-```json
-{
-  "webhook": {
-    "secret": null,
-    "dashboard_url": null
-  }
-}
-```
-
-Loaded in `load_config()` (~line 362) as `WEBHOOK_SECRET` and `WEBHOOK_DASHBOARD_URL`. When `secret` is null, webhook endpoint returns 503. Polling continues regardless.
-
-### Dashboard Endpoint Details
-
-**`POST /api/webhook/github`** (public route — added to `isPublicRoute()` at `server.ts:370`):
-- Validate `X-Hub-Signature-256` against configured secret
-- Parse `X-GitHub-Event` header; only process `issues` events with `action: "labeled"`
-- Check label matches `watch_label` from `daemon-config.json`
-- Write trigger file + delivery log to `~/.shipwright/webhook-deliveries.jsonl`
-- Return 200 on success, 401 on bad signature, 503 if not configured
-- Idempotent: same issue number overwrites the trigger file
-
-**`GET /api/webhook/status`** (protected route):
-- Read `~/.shipwright/webhook-deliveries.jsonl`
-- Return last N deliveries, total count, error count
-
-### FleetState Extension
-
-Add `webhook` field to `FleetState` interface (`server.ts:125`):
-
-```typescript
-webhook?: {
-  configured: boolean;
-  total_deliveries: number;
-  recent_deliveries: number;
-  last_delivery_at: string | null;
-  errors_24h: number;
-};
-```
-
-Populated from `webhook-deliveries.jsonl` in `getFleetState()` (`server.ts:697`).
-
-### Error Handling
-
-| Failure | Behavior |
-|---------|----------|
-| Invalid HMAC signature | 401 response, logged, no trigger file written |
-| Dashboard down | GitHub retries; polling continues as fallback |
-| Daemon not running | Trigger files accumulate, consumed on next start |
-| Trigger dir missing | Created lazily by dashboard; daemon early-returns safely |
-| Malformed trigger JSON | Daemon logs warning, removes file, continues |
-| Disk full | Atomic write fails, 500 to GitHub, polling continues |
-| Rapid re-labels | Same issue number overwrites trigger file (dedup) |
-
-### Backward Compatibility
-
-- Webhook is opt-in. Without `webhook.secret`, endpoint returns 503.
-- Polling continues identically when webhook is not configured.
-- No changes to existing behavior. Trigger check is a no-op when trigger directory doesn't exist.
+- **Dashboard down**: Webhook delivery fails at GitHub's end. GitHub retries with backoff. Daemon poll loop picks up the issue on next cycle regardless.
+- **Malformed payload**: Caught during JSON parse. Logged to `webhook-deliveries.jsonl` with `status: "error"`. Returns `400 Bad Request`.
+- **Queue file contention**: Atomic rename prevents read/write races. If rename fails (file doesn't exist), `daemon_check_webhook_queue` returns immediately — no error.
+- **Disk full / write failure**: `dashboard/server.ts` catches write errors, logs them, returns `500`. Issue will be picked up by poll fallback.
 
 ## Alternatives Considered
 
-1. **Standalone webhook server (separate process)** — Pros: Independent lifecycle, simpler code isolation / Cons: Another port to expose, another process to manage, duplicates HTTP infrastructure in `dashboard/server.ts`, still requires filesystem IPC
+1. **Daemon listens on HTTP directly (bash + netcat/socat)**
+   - Pros: No dashboard dependency, daemon is self-contained
+   - Cons: Bash HTTP servers are fragile and insecure; HMAC-SHA256 verification in bash is awkward (need `openssl dgst`); would duplicate the dashboard's existing HTTP infrastructure; no TLS without additional tooling
 
-2. **Named pipe / Unix socket between dashboard and daemon** — Pros: Truly instant (~0ms vs ~1s), no filesystem polling / Cons: Complex lifecycle management, Bash 3.2 named pipe is fragile under `set -e`, doesn't survive daemon restarts (trigger files do), harder to debug
+2. **Named pipe / Unix socket between dashboard and daemon**
+   - Pros: Lower latency than file-based queue (~0 vs ~1 loop iteration)
+   - Cons: Platform-specific behavior (macOS vs Linux named pipes differ); daemon must keep a reader open or messages are lost; breaks the file-based protocol convention used everywhere else in Shipwright; harder to debug (can't `cat` a pipe to inspect state)
 
-3. **Direct daemon HTTP server (bash + netcat/socat)** — Pros: No dashboard dependency / Cons: Extremely fragile, no TLS, no HTTP parsing, blocks main loop, security risk
-
-4. **GitHub Actions workflow as intermediary** — Pros: No inbound network needed / Cons: 5–15s Actions startup latency, CI minutes cost, more moving parts
+3. **Webhook writes directly to GitHub issue comment, daemon reads comments**
+   - Pros: No local queue file needed
+   - Cons: Adds GitHub API round-trip latency; rate limit concerns; doesn't solve the core problem (daemon still needs to poll for comments)
 
 ## Implementation Plan
 
-- **Files to create:**
-  - `scripts/sw-webhook-test.sh` — Test suite for webhook trigger handling, `--webhook` CLI flag, config loading
+### Files to create
+_None_ — all changes go into existing files.
 
-- **Files to modify:**
-  - `dashboard/server.ts` — `POST /api/webhook/github`, `GET /api/webhook/status`, HMAC validation, trigger file writing, delivery log, `isPublicRoute()`, `FleetState.webhook`, `getFleetState()`
-  - `scripts/sw-daemon.sh` — `webhook.*` in `load_config()` (~line 362) and defaults (~line 207), `daemon_check_webhook_triggers()`, sleep loop (~line 4199), `daemon_init_webhook()`, `--webhook` CLI flag (~line 256), config template (~line 4521), help text
-  - `scripts/sw-daemon-test.sh` — Webhook config loading + trigger file detection tests
-  - `.claude/CLAUDE.md` — Document webhook config and runtime state paths
-  - `package.json` — Register `sw-webhook-test.sh`
+### Files to modify
+| File | Changes |
+|------|---------|
+| `scripts/sw-daemon.sh` | Add `WEBHOOK_SECRET`/`WEBHOOK_ENABLED`/`WEBHOOK_QUEUE` to `load_config()` (~line 361). Add `--webhook`/`--url` flags to `daemon_init()` (~line 5155). Add `daemon_check_webhook_queue()` function. Call it at top of `daemon_poll_loop` before `daemon_poll_issues`. |
+| `dashboard/server.ts` | Add `POST /api/webhook/github` route with HMAC verification, queue write, delivery logging. Add `GET /api/webhook/status` route. Add webhook secret loading from daemon config. Add to `isPublicRoute()`. |
+| `dashboard/public/index.html` | Add webhook status section to dashboard layout. |
+| `dashboard/public/app.js` | Add webhook status panel: indicator, latency, delivery counts, recent deliveries table. Periodic fetch from `/api/webhook/status`. |
+| `.claude/daemon-config.json` | Add `"webhook": { "enabled": false, "secret": "", "url": "" }` block. |
+| `scripts/sw-daemon-test.sh` | Test `daemon_check_webhook_queue` (synthetic JSONL → verify enqueue), empty/missing queue → no-op, `daemon_init --webhook` → config correct (mock `gh api`), `load_config` webhook fields. |
 
-- **Dependencies:** None. Bun's built-in Web Crypto API for HMAC. No new npm packages.
+### Dependencies
+_None new._ Uses Bun built-in `crypto.subtle` for HMAC. Uses existing `openssl` and `gh` CLI for daemon init.
 
-- **New runtime state:**
-  - `~/.shipwright/webhook-triggers/<issue>.json` — Trigger files (transient, consumed by daemon)
-  - `~/.shipwright/webhook-deliveries.jsonl` — Delivery log (append-only)
-
-- **Risk areas:**
-  1. **Race condition on trigger files** — Mitigated by atomic writes (tmp + mv) and daemon consuming files after read
-  2. **Trigger file accumulation when daemon stopped** — On restart, all consumed at once but `daemon_poll_issues()` respects `MAX_PARALLEL` and queues excess
-  3. **HMAC timing attack** — Constant-time comparison via Bun's built-in crypto
-  4. **Dashboard config read** — Dashboard reads `daemon-config.json` for `watch_label` and `webhook.secret`; same pattern as existing `daemon-state.json` reads
-  5. **Test isolation** — Mock trigger directory and file operations; no real dashboard or GitHub
+### Risk areas
+- **`sw-daemon.sh` is 5565 lines** — the `load_config` and `daemon_poll_loop` modifications must be surgical to avoid breaking existing behavior. Test coverage via `sw-daemon-test.sh` mitigates this.
+- **HMAC timing safety** — must use `timingSafeEqual` (Bun provides this via `crypto`), not string comparison, to prevent timing attacks.
+- **Atomic file operations under concurrent writes** — multiple near-simultaneous webhook deliveries appending to the same JSONL file. Bun's `appendFile` is safe for append-only on POSIX, but the atomic rename in the daemon read path ensures no partial reads.
+- **`daemon_init --webhook`** calls `gh api` to create a webhook — must handle existing webhook (409 Conflict) gracefully, and must not store secrets in command history.
 
 ## Validation Criteria
 
-- [ ] `POST /api/webhook/github` returns 401 for invalid HMAC signatures
-- [ ] `POST /api/webhook/github` returns 503 when no webhook secret is configured
-- [ ] `POST /api/webhook/github` writes trigger file only for `issues.labeled` events matching `watch_label`
-- [ ] `POST /api/webhook/github` ignores wrong label, wrong action, or wrong event type
-- [ ] Trigger files use atomic writes (tmp + mv)
-- [ ] `daemon_check_webhook_triggers()` processes and removes trigger files within 1 second
-- [ ] `daemon_check_webhook_triggers()` is a no-op when trigger directory doesn't exist
-- [ ] `daemon_check_webhook_triggers()` handles malformed JSON without crashing
-- [ ] Polling continues identically when webhook is not configured
-- [ ] `daemon init --webhook` generates secret and creates GitHub webhook via `gh api`
-- [ ] `GET /api/webhook/status` returns delivery history with counts
-- [ ] All 22 existing test suites pass
-- [ ] New `sw-webhook-test.sh` suite passes
-- [ ] All new bash is Bash 3.2 compatible
-- [ ] HMAC comparison is constant-time
-
----
-
-The ADR is ready. I wasn't able to write it to `.claude/pipeline-artifacts/design.md` due to file permissions — you'll need to save it there or grant write access to that directory. The design follows established Shipwright patterns (filesystem IPC, atomic writes, error-guarded poll loop calls) and requires zero new dependencies.
+- [ ] `POST /api/webhook/github` with valid HMAC-SHA256 signature returns `202 Accepted` and appends to `webhook-queue.jsonl`
+- [ ] `POST /api/webhook/github` with invalid/missing signature returns `401 Unauthorized` with no queue write
+- [ ] Non-`issues.labeled` events return `200 OK` with no queue write (acknowledged but ignored)
+- [ ] `daemon_check_webhook_queue()` processes queued issues within one loop iteration (<1s typical)
+- [ ] Empty or missing queue file causes no errors (silent no-op)
+- [ ] Concurrent webhook delivery + poll cycle for the same issue does not produce duplicate pipelines
+- [ ] `shipwright daemon init --webhook --url <url>` generates secret, writes config, creates GitHub webhook
+- [ ] All 22 existing test suites pass (`npm test`)
+- [ ] New daemon tests cover: queue processing, empty queue, missing queue, init --webhook config, load_config webhook fields
+- [ ] Dashboard webhook status panel shows delivery count, last delivery, latency, and errors
+- [ ] All bash additions are Bash 3.2 compatible (no associative arrays, no `readarray`, no `${var,,}`)
+- [ ] Webhook secret is never logged or exposed in error messages
