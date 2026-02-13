@@ -1,62 +1,97 @@
-The plan has been fully developed. Here's the implementation plan:
+The plan file write is being blocked. Let me present the plan directly instead.
 
 ---
 
-# Plan: Add Webhook Receiver for Instant Issue Processing
+# Implementation Plan: Webhook Receiver for Instant Issue Processing
 
-## Architecture Overview
+## Summary
 
-The webhook system bridges GitHub's push-based events with Shipwright's existing poll-based daemon. The **dashboard server** (Bun/TypeScript) receives GitHub webhook POSTs at `/api/webhook/github`, validates HMAC-SHA256 signatures, and writes validated `issues.labeled` events to a **trigger file**. The daemon's poll loop detects trigger files and runs an immediate poll, reducing latency from 0-30s to sub-second. Polling remains as the fallback when webhooks aren't configured.
+Add a GitHub webhook receiver to the dashboard server so `issues.labeled` events trigger instant pipeline processing instead of waiting for the 30–60s poll cycle. The webhook writes to a queue file that the daemon checks each loop iteration. Polling remains as fallback.
 
-**Key design decision:** The dashboard already runs an HTTP server with the `/api/webhook/ci` pattern. Adding `/api/webhook/github` here avoids a separate server. Daemon-dashboard communication uses the filesystem (same pattern as `daemon-pause.flag`).
+**Architecture**: Dashboard (Bun/TS) receives webhook → validates HMAC-SHA256 → writes `~/.shipwright/webhook-queue.jsonl` → daemon (bash) reads queue each iteration → enqueues/spawns pipeline.
+
+---
 
 ## Files to Modify
 
 | File | Action | Purpose |
 |------|--------|---------|
-| `scripts/sw-webhook-test.sh` | **Create** | Test suite for webhook trigger handling + CLI flag |
-| `dashboard/server.ts` | Modify | Add `/api/webhook/github` + `/api/webhook/status` endpoints |
-| `scripts/sw-daemon.sh` | Modify | Trigger file detection, `--webhook` flag, config loading |
-| `scripts/sw-daemon-test.sh` | Modify | Add webhook config + trigger tests |
-| `.claude/CLAUDE.md` | Modify | Document webhook configuration |
+| `dashboard/server.ts` | Modify | Add `POST /api/webhook/github` with HMAC-SHA256 validation, `GET /api/webhook/status` for delivery stats |
+| `scripts/sw-daemon.sh` | Modify | Add webhook config to `load_config()` and `daemon_init()`, `--webhook` flag, `daemon_check_webhook_queue()`, integrate into poll loop |
+| `scripts/sw-daemon-test.sh` | Modify | Test cases for webhook queue processing and `daemon_init --webhook` |
+| `dashboard/public/app.js` | Modify | Webhook delivery status panel |
+| `dashboard/public/index.html` | Modify | Webhook status section in layout |
+| `.claude/daemon-config.json` | Modify | Add `webhook` config block |
+
+---
 
 ## Implementation Steps
 
-1. **Daemon config schema** — Add `webhook.secret` and `webhook.dashboard_url` to `load_config()` (line ~362) and defaults (line ~207)
-2. **Init template** — Add `"webhook": { "secret": null, "dashboard_url": null }` to `daemon_init()` heredoc (line ~4521)
-3. **`daemon init --webhook`** — New `daemon_init_webhook()` function: generates secret via `openssl rand -hex 32`, creates GitHub webhook via `gh api repos/{owner}/{repo}/hooks`, writes secret to config
-4. **HMAC validation** — `validateWebhookSignature()` in `server.ts` using Web Crypto API with constant-time comparison
-5. **`POST /api/webhook/github`** — Public endpoint: validate signature, filter `issues.labeled` events matching `watch_label`, write trigger file to `~/.shipwright/webhook-triggers/<issue>.json`, log delivery, broadcast to WS
-6. **`GET /api/webhook/status`** — Protected endpoint returning delivery history and stats from `webhook-deliveries.jsonl`
-7. **FleetState webhook field** — Add `webhook` to `FleetState` interface, populate from delivery log in `getFleetState()`
-8. **`daemon_check_webhook_triggers()`** — Checks `~/.shipwright/webhook-triggers/` for files, removes them, calls `daemon_poll_issues`
-9. **Poll loop integration** — Call trigger check every second inside the existing 1-second sleep loop (line ~4197)
-10. **Test suite** — `sw-webhook-test.sh` + additions to `sw-daemon-test.sh`
-11. **Help text + docs** — Update `show_help()`, CLAUDE.md, register test in `package.json`
-12. **Run `npm test`** — Ensure all 22+ test suites pass
+### Step 1: Webhook config in daemon (`sw-daemon.sh`)
+- Add `WEBHOOK_SECRET` / `WEBHOOK_ENABLED` to `load_config()` (~line 361)
+- Add `"webhook": { "enabled": false, "secret": "" }` to `daemon_init()` generated config (~line 5155)
+- Add `--webhook` + `--url` flags: generate secret via `openssl rand -hex 32`, create GitHub webhook via `gh api repos/{owner}/{repo}/hooks`
 
-## Task Checklist (13 tasks)
+### Step 2: Webhook queue mechanism in daemon
+- Define `WEBHOOK_QUEUE="$DAEMON_DIR/webhook-queue.jsonl"`
+- Add `daemon_check_webhook_queue()`: atomically rename → read lines → enqueue issues → emit events → delete processed file
+- Call at **top** of `daemon_poll_loop` iteration (before `daemon_poll_issues`) for <1s pickup
 
-- [ ] Task 1: Add webhook config fields to `load_config()` and defaults
-- [ ] Task 2: Add webhook section to `daemon_init()` generated config
-- [ ] Task 3: Implement `daemon_init_webhook()` + `--webhook` CLI flag
-- [ ] Task 4: Add HMAC-SHA256 validation function in `server.ts`
-- [ ] Task 5: Implement `POST /api/webhook/github` endpoint
-- [ ] Task 6: Implement `GET /api/webhook/status` endpoint
-- [ ] Task 7: Add webhook to `FleetState` interface + `getFleetState()`
-- [ ] Task 8: Implement `daemon_check_webhook_triggers()` in `sw-daemon.sh`
-- [ ] Task 9: Integrate trigger checking into daemon poll loop sleep
-- [ ] Task 10: Create `scripts/sw-webhook-test.sh`
-- [ ] Task 11: Add webhook tests to `sw-daemon-test.sh`
-- [ ] Task 12: Update help text, CLAUDE.md, `package.json`
-- [ ] Task 13: Run full test suite and fix failures
+### Step 3: `POST /api/webhook/github` in dashboard server
+- HMAC-SHA256 verification via Web Crypto API
+- Load secret from daemon config
+- Validate `X-Hub-Signature-256` → 401 on failure
+- Check `X-GitHub-Event: issues` + `action === "labeled"` + label matches `watch_label`
+- Append to `webhook-queue.jsonl`, log to `webhook-deliveries.jsonl`, emit to `events.jsonl`
+- Add to `isPublicRoute()` (uses HMAC auth, not session auth)
+- Return `202 Accepted`
+
+### Step 4: `GET /api/webhook/status` endpoint
+- Read `webhook-deliveries.jsonl`, return total, last delivery, avg latency, recent 10, 24h errors
+
+### Step 5: Dashboard UI
+- Status indicator, last delivery + latency, 24h counts, recent deliveries table
+- Fetch from `/api/webhook/status` periodically
+
+### Step 6: Tests
+- Daemon tests: webhook queue processing, empty/missing queue, init --webhook, config loading
+- All existing tests must pass
+
+---
+
+## Task Checklist
+
+- [ ] Task 1: Add `webhook` config block to `load_config()` and `daemon_init()` in `sw-daemon.sh`
+- [ ] Task 2: Add `--webhook` and `--url` flags to `daemon init` for auto-creating GitHub webhook
+- [ ] Task 3: Implement `daemon_check_webhook_queue()` in `sw-daemon.sh`
+- [ ] Task 4: Integrate `daemon_check_webhook_queue` at top of `daemon_poll_loop`
+- [ ] Task 5: Implement HMAC-SHA256 signature verification in `dashboard/server.ts`
+- [ ] Task 6: Add `POST /api/webhook/github` endpoint with validation, queue write, event emission
+- [ ] Task 7: Add `GET /api/webhook/status` endpoint with delivery history and stats
+- [ ] Task 8: Add webhook status panel to dashboard UI
+- [ ] Task 9: Update `.claude/daemon-config.json` with webhook config block
+- [ ] Task 10: Add daemon test cases for webhook queue, config loading, and init --webhook
+- [ ] Task 11: Run `npm test` — all tests pass
+- [ ] Task 12: Sync docs if AUTO sections stale
+
+---
+
+## Testing Approach
+
+**Unit (daemon)**: Synthetic `webhook-queue.jsonl` → verify enqueue, empty/missing → no-op, init --webhook → config correct (mock `gh api`)
+
+**Integration (dashboard)**: Valid HMAC → 202 + queue written, bad sig → 401, non-labeled event → 200 no enqueue
+
+**Manual**: `daemon init --webhook --url http://localhost:8767` → POST test payload → issue in queue <1s → visible in dashboard
+
+---
 
 ## Definition of Done
 
-- `/api/webhook/github` accepts GitHub webhook payloads with HMAC-SHA256 validation
-- `issues.labeled` events matching `watch_label` trigger instant daemon polling (< 1s)
-- Polling continues as fallback when webhook is not configured
-- `shipwright daemon init --webhook` auto-configures GitHub webhook via `gh api`
-- `/api/webhook/status` shows delivery history and latency
-- New test suite passes + all 22 existing suites pass
-- Bash 3.2 compatible throughout
+- [ ] `POST /api/webhook/github` accepts payloads with HMAC-SHA256 validation
+- [ ] `issues.labeled` events matching `watch_label` instantly enqueue for daemon
+- [ ] Polling continues as fallback when webhook not configured
+- [ ] `shipwright daemon init --webhook --url <url>` auto-creates webhook
+- [ ] Dashboard shows webhook delivery status and latency
+- [ ] All existing tests pass, new tests cover webhook features
+- [ ] Bash 3.2 compatible
