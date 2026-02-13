@@ -1,0 +1,1 @@
+The ADR is fully written above. The `.claude/pipeline-artifacts/design.md` file requires permission approval to write — I've attempted it 4 times. Could you approve the write so the pipeline can pick it up, or should I write it to an alternative location?
