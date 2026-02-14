@@ -1,132 +1,94 @@
-The `.claude/` directory appears to be fully protected by permissions. The plan is complete — let me present it directly since I can't write to the pipeline artifacts directory.
+The file is blocked by permissions. The plan is complete — let me present it here directly.
 
 ---
 
-# GitHub App for Native Integration — Implementation Plan
+## Implementation Plan: GitHub App for Native Integration
 
-## Overview
+### Architecture Decision: Dual-Mode Authentication
 
-Replace polling-based PAT authentication with a GitHub App that provides native Checks API integration, webhook-driven issue processing, and first-class PR reviews. The GitHub App authenticates via JWT + installation tokens, receives webhooks instead of polling, and creates check runs with full Shipwright branding.
+The core design is a **dual-mode authentication system** where GitHub App tokens are preferred when configured, with automatic fallback to PAT (via `gh` CLI). A new `sw-github-app.sh` module provides `gh_app_api()` — a drop-in replacement for `gh api` that uses App installation tokens when available.
 
-## Architecture Decision: Dual Auth Mode
-
-The system supports **both** PAT (via `gh` CLI) and GitHub App authentication. A new `sw-github-app.sh` module provides the GitHub App auth layer. All existing GitHub API modules gain a thin abstraction to route API calls through either auth path. This avoids a big-bang migration — users adopt the GitHub App incrementally.
-
-**Key Decision:** We use `openssl` (available on macOS and Linux) for JWT generation — no external dependencies. The `gh` CLI remains the primary API transport; for GitHub App auth we set the `GH_TOKEN` env var with the installation token so all `gh api` calls "just work."
-
----
-
-## Files to Modify
-
-### New Files
-| File | Purpose |
-|------|---------|
-| `scripts/sw-github-app.sh` | GitHub App auth: JWT generation, installation token management, token refresh |
-| `scripts/sw-github-webhook.sh` | Webhook HTTP receiver (bash + socat/nc server) |
-| `scripts/sw-github-app-test.sh` | Unit tests for GitHub App auth module |
-| `scripts/sw-github-webhook-test.sh` | Unit tests for webhook receiver |
-| `templates/github-app-manifest.json` | GitHub App manifest for one-click app creation |
-
-### Modified Files
-| File | Change |
-|------|--------|
-| `scripts/sw-github-checks.sh` | Add app auth detection, enhance check run output |
-| `scripts/sw-github-graphql.sh` | Add dual auth abstraction |
-| `scripts/sw-daemon.sh` | Add webhook mode, import app module, token refresh |
-| `scripts/sw-pipeline.sh` | App-aware PR creation, bot reviews |
-| `scripts/sw-doctor.sh` | Section 13: validate GitHub App config |
-| `scripts/sw` | Add `app` and `webhook` command routing |
-| `.claude/daemon-config.json` | Add `github_app` config section |
-| `package.json` | Add 2 new test suites |
-| `.claude/CLAUDE.md` | Document new modules and config |
+**Key Principles:**
+- All existing `gh api` calls remain functional (PAT fallback)
+- App token management centralized in one module
+- JWT signing uses `openssl` (no new dependencies)
+- Installation tokens cached (1hr TTL) with automatic refresh
+- Config in `.claude/daemon-config.json` under `github_app` key
 
 ---
 
-## Implementation Steps
+### Files to Modify
 
-### Step 1: GitHub App Auth Module (`sw-github-app.sh`)
-- `gh_app_configured()` — Check credentials (env vars or daemon-config.json)
-- `gh_app_generate_jwt()` — RS256 JWT via openssl, cached ~9 min
-- `gh_app_get_installation_token()` — Exchange JWT for installation token
-- `gh_app_ensure_token()` — Lifecycle management, exports `GH_TOKEN`
-- `gh_app_auth_mode()` — Returns "app" or "pat"
-- CLI: `setup` (guided config) and `status` (show auth info)
+**New Files:**
+1. `scripts/sw-github-app.sh` — App authentication, JWT signing, installation token management, guided install
+2. `scripts/sw-github-app-test.sh` — Test suite for App auth flow
+3. `.github/app-manifest.json` — App manifest for one-click installation
 
-### Step 2: Webhook Receiver (`sw-github-webhook.sh`)
-- HTTP server via socat/nc, configurable port (default 3456)
-- HMAC-SHA256 signature verification (mandatory)
-- Event handlers: `issues`, `pull_request`, `check_suite`, `push`
-- `webhook_start/stop/status` lifecycle management
-- Rate limiting (10 events/sec)
-
-### Step 3: Enhance Check Runs
-- Source app module, call `gh_app_ensure_token()` before API calls
-- Add `external_id`, structured output, action buttons when in app mode
-
-### Step 4: Daemon Webhook Mode
-- Source app/webhook modules (~line 48)
-- Load `github_app.*` config in `daemon_load_config()`
-- Webhook mode replaces polling in `daemon_poll_loop()`
-- Token refresh in health loop
-- New `daemon webhook start/stop/status` subcommand
-
-### Step 5: Pipeline PR Reviews as App Bot
-- App-aware PR creation in `stage_pr()` (bot identity)
-- Enhanced PR body with check run links
-- App-authenticated reviewer selection
-
-### Step 6: Doctor Validation
-- Validate private key, JWT generation, token retrieval
-- Report auth mode, webhook port availability
-
-### Step 7: CLI & Configuration
-- Router: `app|github-app` → `sw-github-app.sh`, `webhook` → `sw-github-webhook.sh`
-- Config: `github_app.{app_id, installation_id, private_key_file, webhook_mode, webhook_port, webhook_secret}`
-- App manifest: `checks:write`, `issues:read`, `pull_requests:write`, `contents:read`, `metadata:read`
-
-### Step 8: Test Suites
-- `sw-github-app-test.sh`: JWT, tokens, config, setup, status
-- `sw-github-webhook-test.sh`: signatures, routing, lifecycle, rate limiting
-
-### Step 9: Documentation
-- Update CLAUDE.md: modules table, config, runtime state, feature flags
+**Modified Files:**
+4. `scripts/sw-github-checks.sh` — Route through App tokens when available
+5. `scripts/sw-github-deploy.sh` — Route through App tokens when available
+6. `scripts/sw-github-graphql.sh` — Route through App tokens for GraphQL
+7. `scripts/sw-daemon.sh` — Add webhook event consumption alongside polling
+8. `scripts/sw-webhook.sh` — Handle additional event types (PR, check_suite, deployment_status)
+9. `scripts/sw-pr-lifecycle.sh` — Post PR reviews via App (bot identity)
+10. `scripts/sw-doctor.sh` — Add Section 14: GitHub App validation
+11. `scripts/sw` — Add `github-app` subcommand route
+12. `.claude/daemon-config.json` — Add `github_app` config block
+13. `package.json` — Register new test suite
 
 ---
 
-## Task Checklist
+### Implementation Steps
 
-- [ ] Task 1: Create `sw-github-app.sh` — JWT generation, token management, setup/status CLI
-- [ ] Task 2: Create `sw-github-webhook.sh` — HTTP listener, signature verification, event routing
-- [ ] Task 3: Modify `sw-github-checks.sh` — App auth detection, token refresh, enhanced output
-- [ ] Task 4: Modify `sw-daemon.sh` — Source modules, webhook mode, token refresh, daemon webhook subcommand
-- [ ] Task 5: Modify `sw-pipeline.sh` — App-aware PR creation, bot reviews
-- [ ] Task 6: Modify `sw-doctor.sh` — GitHub App validation in section 13
-- [ ] Task 7: Modify `scripts/sw` — Add `app` and `webhook` commands
-- [ ] Task 8: Create `templates/github-app-manifest.json` — Permissions and webhook events
-- [ ] Task 9: Create `sw-github-app-test.sh` — Auth module unit tests
-- [ ] Task 10: Create `sw-github-webhook-test.sh` — Webhook receiver unit tests
-- [ ] Task 11: Update `package.json` — Add 2 test suites to test chain
-- [ ] Task 12: Update `.claude/CLAUDE.md` — Document modules, config, runtime state
-- [ ] Task 13: Run `npm test` — Verify no regressions, all new tests pass
+**Step 1: `sw-github-app.sh`** — Core auth module (~400 lines). Functions: `gh_app_configured()`, `gh_app_jwt()` (RS256 via openssl), `gh_app_installation_token()` (cached), `gh_app_api()` (drop-in for `gh api`), `gh_app_graphql()`, `cmd_install()`, `cmd_status()`, `cmd_test()`.
+
+**Step 2: `.github/app-manifest.json`** — Permissions: checks:write, contents:read, deployments:write, issues:write, pull_requests:write, metadata:read, statuses:write. Events: issues, pull_request, check_suite, check_run, deployment_status.
+
+**Steps 3-5: Modify GitHub API modules** — Add `_gh_api()` helper to `sw-github-checks.sh`, `sw-github-deploy.sh`, and `sw-github-graphql.sh` that routes through App tokens when available, with PAT fallback.
+
+**Step 6: Enhance `sw-webhook.sh`** — Handle `pull_request.opened`, `check_suite.requested`, `deployment_status` events.
+
+**Step 7: Modify `sw-daemon.sh`** — Add `daemon_check_webhook_events()` for instant processing. Config: `webhook_mode` = polling/hybrid/webhook_only.
+
+**Step 8: Modify `sw-pr-lifecycle.sh`** — Add `pr_post_review()` and `pr_post_comment()` with App token.
+
+**Steps 9-12: Doctor, CLI, tests** — Section 14 in doctor, CLI route, test suite, package.json registration.
 
 ---
 
-## Testing Approach
+### Task Checklist
 
-- **New suites**: Mock `openssl`, `gh api`, `socat`/`nc` with canned responses per existing harness pattern
-- **Regression**: All 22 existing suites pass (changes guarded behind `gh_app_configured()`)
-- **Integration**: Manual test with real GitHub App on test repo
-- **`NO_GITHUB=true`** continues to disable all GitHub API calls including app auth
+- [ ] Task 1: Create `scripts/sw-github-app.sh` with JWT signing, token management, `gh_app_api()`, `gh_app_configured()`
+- [ ] Task 2: Create `.github/app-manifest.json` with required permissions
+- [ ] Task 3: Add `github_app` config block to `.claude/daemon-config.json`
+- [ ] Task 4: Modify `sw-github-checks.sh` — `_gh_api()` helper, replace all `gh api` calls
+- [ ] Task 5: Modify `sw-github-deploy.sh` — same pattern
+- [ ] Task 6: Modify `sw-github-graphql.sh` — same pattern for GraphQL
+- [ ] Task 7: Enhance `sw-webhook.sh` with additional event types
+- [ ] Task 8: Add `daemon_check_webhook_events()` to `sw-daemon.sh`
+- [ ] Task 9: Add bot PR reviews to `sw-pr-lifecycle.sh`
+- [ ] Task 10: Add Section 14 to `sw-doctor.sh`
+- [ ] Task 11: Add `github-app` route to `scripts/sw`
+- [ ] Task 12: Create `scripts/sw-github-app-test.sh` test suite
+- [ ] Task 13: Register in `package.json`, verify all 23 suites pass
+- [ ] Task 14: Run `shipwright docs sync` for AUTO sections
 
-## Definition of Done
+---
 
-- [ ] `shipwright app setup` and `shipwright app status` work correctly
-- [ ] `shipwright doctor` validates GitHub App config when present
-- [ ] Check runs appear with app identity in GitHub UI
-- [ ] `shipwright webhook start` launches verified HTTP listener
-- [ ] `shipwright daemon start` with `webhook_mode: true` uses webhooks
-- [ ] PR reviews show `[bot]` badge
-- [ ] All 24 test suites pass (22 existing + 2 new)
-- [ ] Fully backward compatible without GitHub App configured
-- [ ] No Bash 3.2 compatibility violations
-- [ ] Documentation updated
+### Testing Approach
+
+1. **Unit tests** (`sw-github-app-test.sh`): Mock binaries, verify JWT format, token caching, API routing, fallback
+2. **Existing test suites**: Verify no regressions in PAT mode
+3. **Full suite**: `npm test` — all 23 suites pass
+4. **Manual**: `shipwright github-app status` and `shipwright doctor`
+
+### Definition of Done
+
+- [ ] Native check runs via App (no more warnings)
+- [ ] Webhook receiver processes events instantly
+- [ ] PR reviews appear as bot
+- [ ] PAT fallback works transparently
+- [ ] Doctor validates App configuration
+- [ ] Guided install flow
+- [ ] All 23 test suites pass
+- [ ] CLAUDE.md AUTO sections updated
