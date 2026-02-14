@@ -1,29 +1,27 @@
-The plan file is in a protected directory. Let me output the plan directly since the pipeline system needs it written to the artifacts directory.
+The plan has been written to `.claude/pipeline-artifacts/plan.md`. Here's the summary:
 
-The implementation plan is complete. Here's a summary:
+## Implementation Plan: Multi-Model Orchestration (Issue #56)
 
-## Implementation Plan: Multi-Model Orchestration
+**10 files to modify**, **10 implementation tasks**, across 4 core scripts + 4 templates + 2 test files.
 
-### Key Findings from Codebase Analysis
+### Key Changes
 
-The codebase already has significant model routing infrastructure:
-- `intelligence_recommend_model()` with SPRT-based evidence + heuristic fallback
-- A/B testing framework (20% experiment / 80% control defaulting to opus)  
-- Per-model pricing and cost tracking
-- Stuckness detection in build loop (but no model escalation on stuck)
-- `run_stage_with_retry()` with error classification (but no model escalation on retry)
+1. **`sw-intelligence.sh`** — Two new functions:
+   - `intelligence_stage_defaults(stage, complexity)` — maps stage × complexity band → model (haiku/sonnet/opus)
+   - `escalate_model(current)` — chain: haiku→sonnet→opus
 
-### 12 Implementation Steps across 10 files:
+2. **`sw-pipeline.sh`** — Two modifications:
+   - `run_stage_with_retry()` (~L6755): escalate model on each retry attempt
+   - `run_pipeline()` (~L7267): **invert A/B gate** — intelligent routing becomes default (80%), opus becomes control group (20%)
 
-1. **`sw-intelligence.sh`** — Add `intelligence_stage_defaults()` (stage→model map by complexity), `escalate_model()` helper, enhance `intelligence_recommend_model()` with `escalation_attempt` parameter
-2. **`sw-pipeline.sh`** — Add model escalation in `run_stage_with_retry()`, make intelligent routing the default (not A/B gated), generate per-pipeline cost summary
-3. **`sw-loop.sh`** — Add stall-based model escalation when `CONSECUTIVE_FAILURES >= 2`
-4. **`sw-cost.sh`** — Add `cost_pipeline_summary()` for per-model cost breakdown with savings calculation
-5. **Templates** — Update `autonomous`, `standard`, `full`, `deployed` with per-stage model defaults (haiku for intake/pr/merge/monitor, opus for plan/design/compound_quality, sonnet for build/test/review)
-6. **Tests** — New tests in `sw-pipeline-test.sh` and `sw-intelligence-test.sh` covering escalation, routing defaults, and cost summary
+3. **`sw-loop.sh`** (~L2150) — When `CONSECUTIVE_FAILURES >= 2`, escalate model (e.g., sonnet→opus)
 
-### Target outcomes:
-- ~40% cost reduction on simple issues (haiku/sonnet for lightweight stages)
-- Auto-escalation on failure (haiku→sonnet→opus)
-- Stall detection triggers model upgrade in build loop
-- `--model` CLI flag preserved as escape hatch
+4. **`sw-cost.sh`** — New `cost_pipeline_summary()` reads `model-routing.log` + `costs.json` for per-stage cost breakdown
+
+5. **4 pipeline templates** (`standard`, `full`, `autonomous`, `deployed`) — Add per-stage `config.model` defaults (intake→haiku, plan→opus, build→sonnet, etc.)
+
+6. **Tests** — Unit tests in `sw-intelligence-test.sh` + smoke tests in `sw-e2e-smoke-test.sh`
+
+### Execution Order
+
+Tasks 1-2 (intelligence functions) → Tasks 3-5 (pipeline/loop integration) → Task 6 (cost summary) → Task 7 (templates) → Tasks 8-9 (tests) → Task 10 (full suite validation)
