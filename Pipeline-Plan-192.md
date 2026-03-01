@@ -1,14 +1,21 @@
-Perfect! I can see the pipeline structure. Now I'll guide you through brainstorming by asking clarifying questions one at a time.
+The plan is ready for review. Here's a summary:
 
-## Question 1: Scope & Placement
+**Goal:** Add a pipeline progress indicator to the dashboard (Issue #192)
 
-Based on what I see, the dashboard already has multiple tabs (Overview, Pipelines, Timeline, etc.). 
+**Approach:** Compact progress bar in the pipelines table + ETA estimation in the detail panel
 
-**Where should the progress indicator appear?**
+**6 files to modify:**
+1. `helpers.ts` - Add `computeStageProgress()` and `estimateTimeRemaining()` helper functions
+2. `pipelines.ts` - Add progress bar column to table rows + ETA in detail panel
+3. `index.html` - Add "Progress" column header
+4. `styles.css` - Progress bar CSS (reusing existing `stat-bar` pattern)
+5. `helpers.test.ts` - Tests for new helpers
+6. `pipelines.test.ts` - Tests for progress bar rendering
 
-A) **Integrated into the Overview tab** — as a new card/section showing the currently running pipeline's progress
-B) **Primary focus in the Pipelines tab** — as the main content of that tab
-C) **Floating widget** — persistent in the header or sidebar, always visible regardless of tab
-D) **Separate dedicated tab** — a new tab specifically for pipeline progress
-
-Which approach feels most useful for users monitoring active pipelines?
+**Key design decisions:**
+- Reuses existing `stat-bar-track/fill` CSS pattern for visual consistency
+- Progress calculated from `stagesDone.length / STAGES.length` (data already available via WebSocket)
+- ETA estimated from `elapsed_time / stages_completed * stages_remaining`
+- Full ARIA accessibility (`role="progressbar"`, `aria-valuenow`, `aria-label`)
+- No new API calls needed - piggybacks on existing 2s WebSocket push
+- Responsive mobile styles included
