@@ -1,285 +1,233 @@
+Now I have full context. Here is the Architecture Decision Record:
+
+---
+
 # Design: [Test] Skill Injection E2E: Add pipeline progress indicator to dashboard
 
 ## Context
 
-**Problem:** Pipeline status in the dashboard is static. Users don't know how far through the 12-stage delivery pipeline a job has progressed or when it will complete.
+The Overview tab's pipeline cards currently render an SVG node-graph (`renderPipelineSVG` in `dashboard/src/components/charts/pipeline-rail.ts`) to visualize stage progress. This SVG:
 
-**Constraints:**
-- Data already available via WebSocket (stagesDone array pushes every 2s)
-- No new API endpoints can be added (cost/complexity)
-- Must support keyboard navigation and screen readers
-- Must be responsive on mobile (320px+)
-- Visual language must match existing design (stat-bar CSS pattern for consistency)
-- TypeScript codebase with Vitest testing framework
+1. **Cannot be tested with happy-dom** — SVG coordinates are calculated numerically, not as assertable semantic attributes; the existing `pipeline-rail.test.ts` only tests string shape, not accessibility.
+2. **Is not accessible** — no `role`, `aria-valuenow`, or `aria-label`; screen readers see raw SVG text/node labels without context.
+3. **Has no ETA** — the server already exposes `/api/predictions/:issue` (used by `api.fetchPredictions`) but nothing in the Overview tab consumes it.
+4. **Horizontal overflow on mobile** — the SVG is fixed-width (`STAGES.length * 80 + 40 = 920px`) and does not flex-wrap on small screens.
 
-**Architecture context:** The dashboard is event-driven, receiving WebSocket updates from the pipeline orchestrator. The component model is React-based with unidirectional data flow (props down, events up).
+The constraint driving the HTML-based approach is the existing test infrastructure: Vitest + happy-dom cannot meaningfully assert SVG geometry, but can assert HTML attributes like `aria-valuenow` and CSS class names.
 
 ---
 
 ## Decision
 
-### Chosen Approach
+**Replace the SVG rail in Overview pipeline cards with a new `renderPipelineProgress` pure-function component** that produces an accessible HTML progress indicator. The SVG is retained in the detail panel (`pipelines.ts`) where animated visuals remain appropriate.
 
-**1. Progress Visualization Strategy**
-- **Table view:** Compact horizontal progress bar in a new "Progress" column
-  - Renders as `<div class="stat-bar-track"><div class="stat-bar-fill"></div></div>`
-  - Width represents `stagesDone.length / 12 * 100%`
-  - Reuses existing color scheme (green for active, gray for inactive)
-  
-- **Detail panel:** ETA display below progress bar
-  - Format: "~2h 15m remaining" or "< 1 min remaining"
-  - Calculation: `(currentTime - pipelineStartTime) / stageDone * stagesRemaining`
-  - Updates every 2s with new WebSocket data
+Key design choices:
 
-**2. Component Decomposition**
-
-| Component | Responsibility | Single Reason to Change |
-|-----------|-----------------|------------------------|
-| `computeStageProgress()` | Calculate [0..1] progress from stages array | Stages counting logic changes |
-| `estimateTimeRemaining()` | ETA math (elapsed/completed * remaining) | Estimation algorithm needs tuning |
-| `ProgressColumn` (in pipelines.ts) | Render progress bar + ARIA attributes | Visual representation changes |
-| `DetailPanelETA` (in pipelines.ts) | Format and display ETA text | ETA display format changes |
-| CSS `.stat-bar-*` rules | Styling and responsive behavior | Design system updates |
-
-**3. Data Flow**
-
-```
-WebSocket Message
-  ↓
-{ stagesDone: ["intake", "plan", "design"], elapsed_ms: 480000, ... }
-  ↓
-computeStageProgress(3, 12) → 0.25
-  ↓
-ProgressColumn renders <div style={{width: "25%"}} />
-  ↓
-estimateTimeRemaining(480000, 3, 12) → "1h 20m"
-  ↓
-DetailPanelETA displays in panel
-```
-
-**4. Interface Contracts**
-
-```typescript
-// Helper layer
-function computeStageProgress(completed: number, total: number): number
-  // Input: completed stage count, total stage count
-  // Output: [0..1] normalized progress
-  // Precondition: completed <= total
-  // Postcondition: result in [0, 1]
-
-function estimateTimeRemaining(
-  elapsedMs: number,
-  stagesCompleted: number,
-  totalStages: number
-): string | null
-  // Input: elapsed time in ms, completed/total stages
-  // Output: human-readable ETA (e.g., "1h 20m") or null if insufficient data
-  // Precondition: elapsedMs >= 0, 0 <= stagesCompleted <= totalStages
-  // Error: Returns null if stagesCompleted === 0 (avoid divide-by-zero)
-
-// UI layer
-<ProgressIndicator 
-  completed={pipeline.stagesDone.length}
-  total={12}
-  elapsedMs={Date.now() - pipeline.startedAt}
-  label={pipeline.name}
-/>
-  // Props enforced by TypeScript
-  // ARIA attributes generated internally
-```
-
-**5. Error Handling & Edge Cases**
-
-| Case | Handling |
-|------|----------|
-| Pipeline just started (0 stages done) | Progress bar at 0%, ETA shows "calculating..." |
-| Stagespy completes < 1 minute | Show "< 1 min remaining" |
-| Invalid data (stagesDone > 12) | Type system prevents this; helpers validate with assertions |
-| Very fast stages (ETA < 1s) | Round to "< 1 min" to avoid precision artifacts |
-| Missing `startedAt` timestamp | ETA is null, progress bar still renders |
+- **Pure render function, no class/closure** — `renderPipelineProgress({ pipeline, eta_s? }): string`. No internal state; called fresh on every WebSocket re-render cycle. Matches the pattern of all other chart components (`renderPipelineSVG`, `renderBarChart`, `renderDonutChart`, `renderSparkline`).
+- **Module-level ETA cache in `overview.ts`** — `const etaCache = new Map<number, number>()` lives at module scope (not inside the render function) so the async ETA fetch result survives re-renders without causing a full second render pass.
+- **Targeted DOM patch for ETA** — after `container.innerHTML = html`, a `fetchPredictions` loop updates `#pipeline-eta-{issue}` spans directly. This avoids setting up an observable/reactive pattern where none exists in the codebase.
+- **`STAGES` array as canonical source** — `stagesDone.length / STAGES.length` determines the percentage. The server's `stagesDone: string[]` on `PipelineInfo` is the authoritative list of completed stages.
 
 ---
 
 ## Alternatives Considered
 
-### 1. Server-Side Progress Calculation
-**Approach:** Pipeline orchestrator computes progress, sends in WebSocket message
+1. **Option B: Augment SVG rail with an overlay label**
+   - Pros: No visual regression on pipeline cards; preserves animated pulse circle on active node
+   - Cons: SVG ARIA attributes are poorly supported (`role="progressbar"` on `<svg>` is valid but has inconsistent AT support); ETA label placement requires absolute positioning over a variable-width SVG; two code paths to maintain; happy-dom SVG testing remains difficult
+   - **Rejected**: Accessibility and testability goals cannot be met without replacing the SVG in the card context
 
-**Pros:**
-- Single source of truth for progress logic
-- Could include stage timing breakdowns
+2. **Option C: Reactive state subscription (store.subscribe)**
+   - Pros: ETA would update without DOM patching; more "reactive" architecture
+   - Cons: No `store.subscribe` pattern exists anywhere in the codebase (`state.ts` exposes `store.get/set` only); introducing it here would be an architectural mismatch; the targeted DOM patch is simpler and equally correct
+   - **Rejected**: Over-engineering for a one-off async update; doesn't align with existing patterns
 
-**Cons:** ❌
-- Adds complexity to orchestrator (not its concern)
-- Duplicates logic already in client (stagesDone tracking)
-- Increases WebSocket payload size
-- Tightly couples orchestrator to dashboard concerns
-
-**Decision:** REJECTED. Computation is deterministic and cheap—keep it client-side.
-
----
-
-### 2. Detailed Stage Breakdown in Table
-**Approach:** Show all 12 stages as cells (intake ✓, plan ✓, design ◯, ...)
-
-**Pros:**
-- Maximum transparency about which exact stage is blocked
-- Could click a stage to see logs
-
-**Cons:** ❌
-- Table becomes 12 columns wide (not mobile-friendly)
-- Cognitive overload for users who only care about % done
-- Violates table design principle: one metric per column
-- Requires significant responsive redesign
-
-**Decision:** REJECTED. Progress bar is sufficient; use detail panel for granular stage info if needed later.
+3. **Option D: Server-sent ETA embedded in `FleetState`**
+   - Pros: ETA arrives in the WebSocket message; no separate fetch
+   - Cons: Requires modifying `server.ts`, `FleetState` type, and the daemon's state serialization — changes across 3+ layers for a display feature; prediction data is already behind a separate cacheable endpoint
+   - **Rejected**: Scope creep; changes the data contract rather than the view layer
 
 ---
 
-### 3. Real-Time Stage Event Streaming
-**Approach:** WebSocket emits event per stage completion, client tracks timing
+## Component Diagram
 
-**Pros:**
-- Precise stage duration measurement
-- Could show "which stage is slow?"
+```
+┌─────────────────────────────────────────────────────────┐
+│  dashboard/src/views/overview.ts                        │
+│                                                         │
+│  etaCache: Map<number, number>  ← module-level          │
+│                                                         │
+│  renderOverviewPipelines(data: FleetState)              │
+│    │                                                     │
+│    ├── renderPipelineProgress(pipeline, eta_s)  [NEW]   │
+│    │     │                                               │
+│    │     ├── STAGES, STAGE_SHORT  ← design/tokens.ts    │
+│    │     ├── escapeHtml, formatDuration ← core/helpers  │
+│    │     └── PipelineInfo ← types/api.ts                │
+│    │                                                     │
+│    └── (async) api.fetchPredictions(issue)              │
+│           │                                              │
+│           └── GET /api/predictions/:issue               │
+│                 └── server.ts: getMetricsHistory()       │
+│                       └── stage_durations → eta_s        │
+└─────────────────────────────────────────────────────────┘
 
-**Cons:** ❌
-- Requires new WebSocket message type (schema change)
-- Message frequency increases (more server load)
-- Adds event tracking to orchestrator
-- Estimation becomes more complex with variable stage times
-
-**Decision:** REJECTED. Current 2s push is sufficient; ETA using average is "good enough."
+Kept as-is (no changes):
+  renderPipelineSVG ← used in pipelines.ts detail panel only
+```
 
 ---
 
-### 4. Progress as Text Percentage
-**Approach:** "6/12 stages (50%)" in a table cell
+## Interface Contracts
 
-**Pros:**
-- Precise, no ambiguity
-- No CSS changes needed
+```typescript
+// dashboard/src/components/charts/pipeline-progress.ts
 
-**Cons:** ❌
-- Slower to scan visually (requires reading text)
-- Takes more horizontal space
-- Less satisfying UX (visual bar is more intuitive)
-- Doesn't leverage existing stat-bar CSS pattern
+import { STAGES, STAGE_SHORT } from "../../design/tokens";
+import { escapeHtml, formatDuration } from "../../core/helpers";
+import type { PipelineInfo } from "../../types/api";
 
-**Decision:** REJECTED. Visual bar + text ETA is more UX-friendly.
+export interface PipelineProgressOptions {
+  pipeline: PipelineInfo;  // must be a valid PipelineInfo; stage may be ""
+  eta_s?: number;          // seconds until completion; undefined or 0 → no ETA label
+}
+
+// Pure function — never throws.
+// Preconditions:
+//   - pipeline.stagesDone is string[] (may be empty)
+//   - pipeline.issue is a number (used as DOM id suffix)
+// Postconditions:
+//   - returned string contains role="progressbar"
+//   - aria-valuenow = pipeline.stagesDone.length
+//   - aria-valuemax = STAGES.length (11)
+//   - aria-valuemin = "0"
+//   - aria-label contains "Pipeline #<issue>", stage name, and percentage
+//   - all user-controlled strings passed through escapeHtml()
+export function renderPipelineProgress(opts: PipelineProgressOptions): string;
+```
+
+**ETA cache contract (overview.ts):**
+
+```typescript
+// Module-level — survives across render() calls, cleared on tab destroy()
+const etaCache = new Map<number, number>(); // issue → eta_s
+
+// Called after container.innerHTML is set:
+for (const p of data.pipelines) {
+  api.fetchPredictions(p.issue).then((pred) => {
+    if (typeof pred.eta_s === "number") {
+      etaCache.set(p.issue, pred.eta_s);
+      const el = document.getElementById("pipeline-eta-" + p.issue);
+      if (el) el.textContent = pred.eta_s > 0 ? "~" + formatDuration(pred.eta_s) + " remaining" : "";
+    }
+  });
+  // No .catch() needed — fetchPredictions already catches in api.ts
+}
+```
+
+---
+
+## Data Flow
+
+```
+WebSocket message
+  → store.set("fleetState", data)
+  → overview.render(state: FleetState)
+    → renderOverviewPipelines(data)
+      → for each p of data.pipelines:
+           eta_s = etaCache.get(p.issue)       // sync: may be undefined on first render
+           html += renderPipelineProgress({pipeline: p, eta_s})
+      → container.innerHTML = html              // synchronous DOM update
+      → for each p: fetchPredictions(p.issue)  // async fan-out, does NOT block render
+           → etaCache.set(p.issue, eta_s)
+           → document.getElementById("pipeline-eta-N").textContent = "~Xm remaining"
+```
+
+**Why this order matters:** The synchronous `innerHTML` write happens first using cached ETA (possibly stale on first load, but correct on subsequent renders). The async ETA fetch updates only the ETA span, avoiding a second full-card re-render that would cause flicker or lose click event listeners.
+
+---
+
+## Error Boundaries
+
+| Layer | Error | Handling |
+|---|---|---|
+| `renderPipelineProgress` | `pipeline.stagesDone` is undefined | `|| []` guard; renders `0%`, no chips marked done |
+| `renderPipelineProgress` | `pipeline.stage` is `""` | Renders `"pending"` in aria-label; no chip gets `.active` class |
+| `renderPipelineProgress` | `eta_s` is `0` or `undefined` | ETA span rendered empty; no `"remaining"` text |
+| `renderPipelineProgress` | `pipeline.title` contains `<script>` | `escapeHtml()` in `ariaLabel`; no XSS vector |
+| `api.fetchPredictions` | Network error or non-200 | Already wrapped in `.catch(() => ({}))` in `api.ts:381`; ETA cache entry never set; span stays empty |
+| `overview.ts` ETA patch | `#pipeline-eta-N` not found (re-render removed card) | `if (el)` guard; silent no-op |
 
 ---
 
 ## Implementation Plan
 
-### Files to Create
-- None (all functionality fits into existing files)
+**Files to create:**
 
-### Files to Modify
+- `dashboard/src/components/charts/pipeline-progress.ts` — new pure-function component
+- `dashboard/src/components/charts/pipeline-progress.test.ts` — 16 unit tests
 
-| File | Changes | Rationale |
-|------|---------|-----------|
-| `src/helpers.ts` | Add `computeStageProgress(completed, total)` and `estimateTimeRemaining(...)` | Pure functions, fully testable, reusable |
-| `src/pipelines.ts` | Add `ProgressColumn` component + import helpers; add ETA to detail panel | UI logic lives here; hooks into existing WebSocket data |
-| `src/index.html` | Add "Progress" column header in table thead | Markup alignment with table structure |
-| `src/styles.css` | Reuse `.stat-bar-track` and `.stat-bar-fill` (already exist); add mobile breakpoint rule for bar height | Visual consistency; responsive behavior |
-| `src/helpers.test.ts` | Test `computeStageProgress()`, `estimateTimeRemaining()` with edge cases | Edge case coverage: 0 stages, full pipeline, invalid input |
-| `src/pipelines.test.ts` | Test `ProgressColumn` renders with ARIA attributes; ETA text updates on WebSocket refresh | Integration test: props flow → output |
+**Files to modify:**
 
-### Dependencies
-- **No new npm packages needed.** All functionality uses standard TypeScript, React, and existing dependencies.
+- `dashboard/src/views/overview.ts` — add import, module-level `etaCache`, replace `renderPipelineSVG` call in card HTML, add async ETA fetch loop
+- `dashboard/public/styles.css` — add `.pipeline-progress-*` and `.pipeline-stage-chip` CSS rules after the `.pipeline-meta` block (~line 715); add `@media (max-width: 480px)` rule hiding `.pipeline-progress-stages`
 
-### Risk Areas
+**Dependencies:** None new. Reuses `STAGES`, `STAGE_SHORT` (tokens.ts), `escapeHtml`, `formatDuration` (helpers.ts), `api.fetchPredictions` (api.ts), `PipelineInfo` (types/api.ts).
 
-| Risk | Mitigation |
-|------|-----------|
-| **Inaccurate ETA early in pipeline** (first 1-2 stages might be slow, averaging skews estimate) | Display "calculating..." until 2+ stages done; educate users that ETA refines over time |
-| **Progress bar clipped on mobile** (if 6 pixels minimum width needed) | Set `min-width: 8px` on bar; test at 320px viewport |
-| **Screen reader announces "0% progress" for every update** (noisy)| Use `aria-live="polite"` + `aria-label="Pipeline 6 of 12 stages complete, approximately 1 hour remaining"` to batch updates |
-| **Non-linear stage times** (some stages are 30s, others 30min; averaging fails) | ETA is advisory only, not a guarantee; UI should clearly indicate this |
-| **Stages can be skipped** (e.g., "deploy" stage disabled in template) | CURRENT DESIGN ASSUMES ALL 12 STAGES. If stage skipping is added later, need to track `totalStages` per pipeline, not hardcode 12 |
+**Risk areas:**
+
+1. **`renderPipelineSVG` import in `overview.ts`** — after removing the SVG call from pipeline cards, verify whether `renderPipelineSVG` is still used elsewhere in `overview.ts`. If not, remove the import to avoid a dead-import lint warning. (`pipelines.ts` has its own import of `renderPipelineSVG`; it is unaffected.)
+2. **`stagesDone` vs `STAGES` mismatch** — `STAGES` has 11 entries (intake → monitor). The server may send `stagesDone` entries that are not in `STAGES` (e.g. a future stage name). The `indexOf` check in chip rendering safely falls through to the neutral state; the percentage cap at 100 prevents overflow.
+3. **ETA cache growth** — `etaCache` is module-level and never cleared. For the typical use case (<10 active pipelines) this is immaterial. If a pipeline completes and is removed from `data.pipelines`, its cache entry becomes a stale orphan but causes no visible issue.
+4. **CSS animation `stage-glow`** — the `.pipeline-stage-chip.active` rule references a `stage-glow` keyframe animation. This keyframe must be defined in `styles.css` (either pre-existing or added alongside the new rules); omitting it silently degrades to no animation.
 
 ---
 
 ## Validation Criteria
 
-### Functional
-- [ ] Progress bar width updates every 2s when new WebSocket message arrives
-- [ ] ETA text displays "calculating..." until 2 stages complete, then shows best estimate
-- [ ] ETA updates correctly when elapsed time or stages change
-- [ ] Progress bar reaches 100% width when all 12 stages are in stagesDone
-- [ ] No crashes when pipeline data is missing or malformed
+**Accessibility**
+- [ ] `role="progressbar"` present on wrapper element
+- [ ] `aria-valuenow` equals `pipeline.stagesDone.length` for each rendered card
+- [ ] `aria-valuemin="0"` and `aria-valuemax="11"` present
+- [ ] `aria-label` contains issue number, stage name (or "pending"), and percentage
 
-### Accessibility (WCAG 2.1 Level AA)
-- [ ] Progress bar has `role="progressbar"` + `aria-valuenow` (0–100)
-- [ ] Screen reader announces: "Pipeline [name], 6 of 12 stages complete, approximately 1 hour remaining"
-- [ ] Keyboard navigation: Tab into progress bar region (not interactive, but in DOM order)
-- [ ] Color contrast: Bar fill (green) has 4.5:1 ratio against light background
-- [ ] No color-only indicator: bar includes numeric label or ARIA text
+**Correctness**
+- [ ] Progress fill `width` style equals `Math.round(stagesDone.length / STAGES.length * 100)`%
+- [ ] Chips with `.done` class count equals `stagesDone.length`
+- [ ] Exactly one chip has `.active` class when `pipeline.stage` matches a `STAGES` entry
+- [ ] ETA span is empty when `eta_s` is `undefined` or `0`; shows `"~Xm remaining"` when `eta_s > 0`
 
-### Responsive
-- [ ] Progress bar renders at 320px (mobile), 768px (tablet), 1440px (desktop)
-- [ ] Bar height is readable on mobile (minimum 6px, recommended 8px)
-- [ ] ETA text doesn't overflow cell on mobile (use abbreviated format: "1h 20m" not "1 hour 20 minutes")
-- [ ] Touch targets for detail panel expand > 44px if clickable
+**Security**
+- [ ] `<script>` in `pipeline.title` does not appear unescaped in rendered output
+- [ ] All chip `title` attributes use `escapeHtml(stage)` even for static values
 
-### Performance
-- [ ] No layout thrashing: progress bar width animates smoothly via CSS (no JS re-layout per update)
-- [ ] Helper functions execute in < 1ms (pure math, no DOM)
-- [ ] No memory leaks: event listeners cleaned up on unmount
+**Tests**
+- [ ] All 16 unit tests in `pipeline-progress.test.ts` pass
+- [ ] `npm test` exits 0 — no regressions in `overview.test.ts`, `pipeline-rail.test.ts`, or any other suite
+- [ ] Coverage for `pipeline-progress.ts`: ≥ 70% statements, ≥ 60% branches (vitest coverage config)
 
-### Integration
-- [ ] Works with all pipeline templates (fast, standard, full, hotfix, autonomous)
-- [ ] Works with pipelines that have 0 stages done (fresh pipeline shows 0%)
-- [ ] Works with pipelines that stalled (elapsed time grows, ETA increases)
-- [ ] Test: add progress bar to 3 pipelines simultaneously, all update independently
+**Responsive**
+- [ ] At viewport width < 480px, `.pipeline-progress-stages` is `display: none`; progress bar track remains visible
 
-### Test Coverage
-- [ ] Unit: `computeStageProgress()` with inputs [0, 12], [6, 12], [12, 12]
-- [ ] Unit: `estimateTimeRemaining()` with [0ms, 0 stages], [120000ms, 1 stage], [big times]
-- [ ] Unit: ETA returns null when stagesCompleted === 0 (avoid division by zero)
-- [ ] Integration: ProgressColumn renders bar with correct ARIA attributes
-- [ ] E2E: WebSocket message triggers re-render; bar width changes; ETA updates
+**Regression**
+- [ ] Pipeline card click navigation to Pipelines tab still works (click listener is re-attached after `innerHTML` write)
+- [ ] `renderPipelineSVG` still renders correctly in the Pipelines detail panel (not affected by this change)
 
 ---
 
-## Design Notes
+## Test Pyramid Breakdown
 
-### Why Reuse stat-bar CSS?
-Existing `.stat-bar-track` / `.stat-bar-fill` pattern is used elsewhere in the dashboard (e.g., resource usage). Reusing it ensures:
-- Visual consistency (same green, same proportions)
-- Maintenance: single CSS rule for all progress bars
-- Responsive behavior already tested
-- Designers know what it looks like
+| Layer | Count | Coverage target |
+|---|---|---|
+| Unit (`pipeline-progress.test.ts`) | 16 | 100% statements on the new pure function |
+| Integration | 0 new | `overview.test.ts` existing suite covers the overview render path |
+| E2E | 0 new | Manual browser smoke: load dashboard with active pipelines, verify ETA appears after ~1s |
 
-### Why ETA Stays in Detail Panel?
-Progress bar goes in table (high-level summary), ETA goes in detail panel (precision detail). This mirrors dashboard design:
-- **Table:** Quick scan, summaries, comparisons
-- **Detail panel:** Deep dive, contextual information
+**Critical paths explicitly covered by the 16 unit tests:**
 
-### Why No Percentage Text?
-The bar itself IS the percentage (width speaks for itself). Adding "50%" text is redundant for visual users and clutters the mobile view. ARIA label provides the number to screen reader users.
-
-### Why Estimation ≠ Guarantee?
-ETA is heuristic: `(elapsed / completed) * remaining`. This assumes:
-- Uniform stage duration (false—design stage ≠ build stage)
-- No future errors (stages might fail and restart)
-- Current velocity continues (false during peak load)
-
-Users should see ETA as "ballpark," not contract. If precision matters, pipeline orchestrator can emit per-stage timings later.
-
----
-
-## Future Enhancements (Out of Scope)
-
-- [ ] Click progress bar to expand → see all 12 stages with ✓/◯ indicators
-- [ ] Color gradient: red (0–25%), yellow (25–75%), green (75–100%)
-- [ ] Per-stage timing breakdown in detail panel
-- [ ] ETA confidence indicator ("high confidence" vs "still calculating")
-- [ ] Pause/resume pipeline from detail panel (API change needed)
-
----
-
-## Sign-Off
-
-This ADR is ready for implementation. The design is minimal, reuses existing patterns, has clear separation of concerns, and includes comprehensive accessibility and mobile support. Helper functions are fully testable in isolation. Risk areas are documented with mitigations.
+- Happy path: 3 stages done, active stage, ETA → correct `aria-valuenow`, fill width, chip classes, ETA text
+- Error case 1: `eta_s = undefined` → ETA span empty, no `"remaining"` text
+- Error case 2: `stagesDone = []`, `stage = ""` → `0%`, `"pending"` in aria-label, no chip marked active or done
+- Edge case 1: all 11 stages done → `100%`, `aria-valuenow="11"`
+- Edge case 2: XSS in title → `<script>` escaped in output
+- Edge case 3: `eta_s = 0` → treated as absent, no ETA displayed
