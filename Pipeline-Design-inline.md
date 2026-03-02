@@ -1,115 +1,115 @@
-Now I have everything I need to produce the ADR.
-
----
-
 # Design: Add a shipwright ping command that prints pong to stdout and exits 0
 
 ## Context
 
-Shipwright is a bash-based CLI tool with 100+ commands dispatched through a central router (`scripts/sw`) via a `case` statement. Each command is a standalone bash script (`scripts/sw-<name>.sh`) with a paired test file (`scripts/sw-<name>-test.sh`). The `sw-hello.sh` command (67 lines) is the established template for simple diagnostic/utility commands and is the direct model for this implementation.
-
-The ping command serves a concrete operational purpose: it provides the simplest possible liveness probe. `shipwright ping` can be called by health-check scripts, CI pipelines, and orchestration layers to verify the CLI binary is installed and executable without invoking any external dependencies (GitHub API, tmux, database, etc.).
+Shipwright is a CLI orchestration tool with 100+ subcommands, each implemented as a standalone bash script (`scripts/sw-<name>.sh`) dispatched by a central router (`scripts/sw`). The `ping` command is a liveness probe — a minimal diagnostic that confirms the CLI is on `$PATH`, executable, and returns a known exit code. This pattern is well-established in networked systems and developer tooling (Docker, kubectl, etc.) as the simplest possible health check.
 
 **Constraints from the codebase:**
-- All scripts must be Bash 3.2 compatible — no `declare -A`, no `${var,,}`, no `readarray`
-- `set -euo pipefail` is mandatory in every script
-- Output must be plain `echo` to stdout; no ANSI color in the primary response payload (color helpers are for diagnostics, not protocol output)
-- The router dispatches via `exec` — the case entry must be placed before the `*)` default at `scripts/sw:608`
-- Test suites must be registered in the `npm test` chain in `package.json`
-
----
-
-## Decision
-
-**Standalone script pattern**, structurally identical to `sw-hello.sh`.
-
-The command is implemented as `scripts/sw-ping.sh` with:
-- `echo "pong"` as the sole output on the happy path (no color wrappers — the response is a protocol token, not a user message)
-- `exit 0` (implicit from `echo` succeeding under `set -euo pipefail`)
-- `--help/-h` and `--version/-v` flags (consistent with every other command; omitting them would make ping the only command that doesn't respond to `--help`)
-- Unknown-argument guard with `exit 1`
-
-The router entry is inserted at `scripts/sw:607` (after `hello)`, before `*)`):
-
-```bash
-ping)
-    exec "$SCRIPT_DIR/sw-ping.sh" "$@"
-    ;;
-```
+- All scripts must be Bash 3.2 compatible (no associative arrays, no `${var,,}`, no `readarray`)
+- `set -euo pipefail` and an ERR trap are mandatory on every script
+- `VERSION="3.2.4"` must appear at the top of every script and stay in sync with `package.json`
+- The router (`scripts/sw`) dispatches via a `case` statement using `exec` — new commands get one `case` entry immediately before the `*)` wildcard at line ~608
+- Test files mirror implementation files 1:1 (`sw-ping-test.sh` ↔ `sw-ping.sh`)
+- Test suites are registered in `package.json`'s `"test"` script as a `&&`-chained bash invocation sequence
 
 ---
 
 ## Component Diagram
 
 ```
-┌─────────────────────────────────────────────────────────────────┐
-│                        shipwright CLI                           │
-│                                                                 │
-│   User / CI / Health-check script                               │
-│         │                                                       │
-│         ▼                                                       │
-│   ┌──────────────┐   exec    ┌─────────────────────────────┐   │
-│   │  scripts/sw  │──────────▶│     scripts/sw-ping.sh      │   │
-│   │  (router)    │           │  ┌───────────────────────┐  │   │
-│   │              │           │  │  arg parser (case)    │  │   │
-│   │  case "ping" │           │  │  - "" → echo "pong"   │  │   │
-│   │              │           │  │  - --help/-h → help   │  │   │
-│   └──────────────┘           │  │  - --version/-v → ver │  │   │
-│                               │  │  - * → error + exit 1 │  │   │
-│   ┌──────────────────────┐   │  └───────────────────────┘  │   │
-│   │ scripts/sw-ping-     │   │                             │   │
-│   │ test.sh              │   │  Deps: lib/helpers.sh        │   │
-│   │  (6 test cases)      │   │  (optional, fallback inline) │   │
-│   └──────────────────────┘   └─────────────────────────────┘   │
-│          ▲                                                       │
-│   npm test chain (package.json)                                  │
-└─────────────────────────────────────────────────────────────────┘
+┌──────────────────────────────────────────────────────────────┐
+│  User Shell                                                   │
+│  $ shipwright ping                                            │
+└─────────────────────┬────────────────────────────────────────┘
+                      │ exec via PATH
+                      ▼
+┌──────────────────────────────────────────────────────────────┐
+│  Router  scripts/sw                                           │
+│  main() → case "$cmd" in                                      │
+│    ping)  exec "$SCRIPT_DIR/sw-ping.sh" "$@"  ←── NEW        │
+│    hello) exec "$SCRIPT_DIR/sw-hello.sh" "$@"                 │
+│    *)     error + exit 1                                      │
+│  esac                                                         │
+└─────────────────────┬────────────────────────────────────────┘
+                      │ exec (replaces router process)
+                      ▼
+┌──────────────────────────────────────────────────────────────┐
+│  Command  scripts/sw-ping.sh                                  │
+│  main() → case "${1:-}" in                                    │
+│    "")         echo "pong" && exit 0      ← happy path        │
+│    --help|-h)  show_help && exit 0                            │
+│    --version)  echo "$VERSION" && exit 0                      │
+│    *)          error + show_help && exit 1                    │
+│  esac                                                         │
+└──────────────────────────────────────────────────────────────┘
+                      │ independent test execution
+                      ▼
+┌──────────────────────────────────────────────────────────────┐
+│  Test Suite  scripts/sw-ping-test.sh                          │
+│  Calls sw-ping.sh directly (not via router)                   │
+│  6 assertions: output, exit code, --help, -h, --version,     │
+│  invalid option                                               │
+│  Reports PASS/FAIL counts; exits 1 if any FAIL > 0           │
+└──────────────────────────────────────────────────────────────┘
 ```
 
-**Component responsibilities — one reason to change each:**
+---
 
-| Component | Single Responsibility | Changes When |
-|-----------|----------------------|--------------|
-| `scripts/sw` | Route command tokens to scripts | New commands are added / removed |
-| `scripts/sw-ping.sh` | Print `pong` and exit | Ping behavior changes |
-| `scripts/sw-ping-test.sh` | Verify ping contract | Test cases added or ping contract changes |
-| `package.json` `test` script | Enumerate all test suites | Test suite files added / removed |
+## Decision
+
+Implement `ping` as a **standalone script** (`scripts/sw-ping.sh`) registered in the central router, following the identical pattern as `sw-hello.sh`. The command has a single responsibility: print `pong\n` to stdout and exit 0 when called with no arguments.
+
+**Specific patterns applied:**
+
+- `main()` uses a `case "${1:-}"` switch — the `:-` default prevents `set -u` from aborting when no argument is passed
+- `exec` in the router replaces the router process with the command process — no subprocess overhead, no double-ERR-trap noise
+- Helper fallbacks (`info()`, `success()`, etc.) are inlined as one-liners, sourced conditionally from `lib/helpers.sh`, so the script works both standalone and within the full CLI
+- `((PASS++))` arithmetic in the test file is safe under `pipefail` on Bash 3.2 — confirmed by the existing `sw-hello-test.sh` which uses this exact pattern at lines 15 and 29
+- Test file uses inline `assert_equals`/`assert_exit_code` helpers (not `lib/test-helpers.sh`) — matching the `sw-hello-test.sh` self-contained pattern
 
 ---
 
 ## Interface Contracts
 
 ```bash
-# ── sw-ping.sh public interface ─────────────────────────────────────────────
+# sw-ping.sh — Public interface
 
-# Invocation forms:
-#   sw-ping.sh              → stdout: "pong\n"    exit: 0
-#   sw-ping.sh --help       → stdout: <help text>  exit: 0
-#   sw-ping.sh -h           → stdout: <help text>  exit: 0
-#   sw-ping.sh --version    → stdout: "<semver>\n" exit: 0
-#   sw-ping.sh -v           → stdout: "<semver>\n" exit: 0
-#   sw-ping.sh <unknown>    → stderr: error msg    exit: 1
+# Invocation (no args): happy path
+sw-ping.sh
+# stdout: "pong\n"
+# stderr: (empty)
+# exit:   0
 
-# Preconditions:
-#   - bash >= 3.2 available at /usr/bin/env bash
-#   - lib/helpers.sh may or may not be present (graceful fallback required)
+# Invocation (--help or -h): help text
+sw-ping.sh --help | -h
+# stdout: help text containing "USAGE"
+# stderr: (empty)
+# exit:   0
 
-# Postconditions (happy path):
-#   - Exactly the string "pong" followed by a newline written to stdout
-#   - Nothing written to stderr
-#   - Exit status 0
+# Invocation (--version): version string
+sw-ping.sh --version
+# stdout: semver string matching /^[0-9]+\.[0-9]+\.[0-9]+/
+# stderr: (empty)
+# exit:   0
 
-# Error contract:
-#   - Exit status 1 on unrecognized argument
-#   - Error message to stderr (not stdout)
-#   - No side effects (no files written, no network calls, no env mutations)
+# Invocation (unknown flag): error path
+sw-ping.sh --anything-else
+# stdout: help text
+# stderr: error message "Unknown option: ..."
+# exit:   1
 
-# ── Router contract (scripts/sw lines 605-613) ──────────────────────────────
+# Router contract
+# scripts/sw dispatches: exec "$SCRIPT_DIR/sw-ping.sh" "$@"
+# The router passes ALL remaining args verbatim — sw-ping.sh owns its own arg parsing
+```
 
-# Input: $1 == "ping"
-# Effect: exec replaces the router process with sw-ping.sh
-#         All remaining argv ($@) forwarded to sw-ping.sh
-# No return: exec never returns on success
+```bash
+# sw-ping-test.sh — Test harness interface
+
+# Outputs to stdout: colored PASS/FAIL lines + "PASS: N" + "FAIL: N"
+# Exit code: 0 if FAIL==0, else 1
+# No external dependencies — self-contained (no lib/test-helpers.sh)
+# Direct invocation: bash scripts/sw-ping-test.sh
 ```
 
 ---
@@ -117,28 +117,45 @@ ping)
 ## Data Flow
 
 ```
-stdin  ──(not read)──▶  sw-ping.sh
-argv   ──────────────▶  arg parser (case statement)
-                               │
-                    ┌──────────┴──────────┐
-                    │ "" (no args)        │ --help/-h   │ --version/-v  │ *
-                    ▼                     ▼             ▼               ▼
-               echo "pong"          cat <<EOF       echo $VERSION   error() >&2
-               to stdout            to stdout       to stdout       + show_help
-               exit 0               exit 0          exit 0          exit 1
+Request path (no args):
+  User → shell → scripts/sw [cmd=ping] → exec sw-ping.sh → main("") → echo "pong" → stdout → exit 0
+
+Request path (--help):
+  User → shell → scripts/sw [cmd=ping, args=--help] → exec sw-ping.sh --help
+    → main("--help") → show_help() → stdout → exit 0
+
+Error path (unknown flag):
+  User → shell → scripts/sw [cmd=ping, args=--bogus] → exec sw-ping.sh --bogus
+    → main("--bogus") → error() [stderr] + show_help() [stdout] → exit 1
+
+Test execution path (isolated):
+  npm test → bash sw-ping-test.sh
+    → sw-ping.sh (direct, no router)
+    → capture stdout + exit code
+    → assert_equals / assert_exit_code → PASS/FAIL counters → exit 0|1
 ```
 
-There is no state read or written. No files. No environment variables queried beyond `BASH_SOURCE` (for `SCRIPT_DIR`). No network. This is a pure function: deterministic, zero side effects, zero external dependencies.
+---
+
+## Error Boundaries
+
+| Component | Errors It Handles | Errors It Propagates |
+|---|---|---|
+| `scripts/sw` (router) | Unknown command name → `error + exit 1` | Passes all args verbatim to `sw-ping.sh`; does not catch ping errors |
+| `sw-ping.sh` | Unknown flag → `error + exit 1`; missing helpers (test env) → fallback helpers | ERR trap catches unexpected failures; exits with bash error code |
+| `sw-ping-test.sh` | Assertion failures → `FAIL++` + diagnostic message; never aborts mid-suite | `set -euo pipefail` still active — unexpected script errors exit immediately with line/status |
+
+**Key boundary**: The router uses `exec` (not a subshell), so the ping script's exit code becomes the router's exit code directly. There is no error translation layer between them.
 
 ---
 
 ## Alternatives Considered
 
-1. **Inline in router (`scripts/sw`)** — Pros: zero new files. Cons: violates every established convention; untestable in isolation; sets a precedent that degrades the architecture for every future simple command; inconsistent with `hello`, which is structurally identical in complexity. **Rejected.**
+1. **Inline in router (`scripts/sw`)** — Pros: No new file, zero dispatch overhead. Cons: Violates the single responsibility of the router (it routes, not executes); breaks testability (can't call `sw-ping.sh` directly); deviates from every other command; makes the router grow without bound. **Rejected.**
 
-2. **Shared "simple command" library** — Pros: DRY across `hello` and `ping`. Cons: premature abstraction — two commands don't justify a shared library; adds indirection with no benefit; forces future commands into a rigid template. **Rejected.**
+2. **Shared `ping` function in `lib/helpers.sh`** — Pros: Reusable if other scripts wanted a liveness check. Cons: Premature abstraction — nothing else needs `ping`; `lib/helpers.sh` is for output/event utilities, not commands; adds coupling to a shared library that has no other command logic. **Rejected.**
 
-3. **`printf` instead of `echo`** — Pros: more portable across edge-case `/bin/sh` interpreters. Cons: the entire codebase uses `echo`; this file is `#!/usr/bin/env bash` so portability is not a concern; `printf` with no format string is unconventional. **Rejected — use `echo "pong"`.**
+3. **`shipwright ping` as a router alias for `shipwright hello`** — Pros: Near-zero implementation. Cons: Wrong output (`hello world` ≠ `pong`), wrong semantics, confusing to users, not independently testable. **Rejected.**
 
 ---
 
@@ -146,54 +163,41 @@ There is no state read or written. No files. No environment variables queried be
 
 **Files to create:**
 
-| File | Lines (est.) | Purpose |
-|------|-------------|---------|
-| `scripts/sw-ping.sh` | ~67 | Command implementation (mirrors `sw-hello.sh` structure) |
-| `scripts/sw-ping-test.sh` | ~108 | 6-case test suite (mirrors `sw-hello-test.sh` structure) |
+| File | Purpose |
+|---|---|
+| `scripts/sw-ping.sh` | The `ping` command implementation (~67 lines, mirrors `sw-hello.sh`) |
+| `scripts/sw-ping-test.sh` | 6-test suite (~108 lines, mirrors `sw-hello-test.sh`) |
 
 **Files to modify:**
 
-| File | Location | Change |
-|------|----------|--------|
-| `scripts/sw` | After line 607 (after `hello)` block, before `*)`) | Add `ping) exec "$SCRIPT_DIR/sw-ping.sh" "$@" ;;` |
-| `package.json` | `"test"` script string | Append `&& bash scripts/sw-ping-test.sh` to the test chain |
+| File | Change | Location |
+|---|---|---|
+| `scripts/sw` | Add `ping)` case before `*)` wildcard | Lines 605–607 (insert before line 608) |
+| `package.json` | Append `&& bash scripts/sw-ping-test.sh` to `"test"` script | Line 39 |
 
-**Dependencies:** None. No new packages, libraries, or external tools.
+**Dependencies:** None. No new packages, no new libraries.
 
 **Risk areas:**
 
-| Risk | Severity | Mitigation |
-|------|----------|-----------|
-| `((PASS++))` under `set -euo pipefail` evaluates to exit 1 when result is 0 | High | Use `((PASS++)) \|\| true` OR restructure as `PASS=$((PASS + 1))` — matches `sw-hello-test.sh` exactly which already handles this |
-| ERR trap in test file fires on intentional non-zero exits | High | **No ERR trap in `sw-ping-test.sh`** — capture exit codes with `cmd \|\| local ec=$?` pattern (as done in `sw-hello-test.sh:92`) |
-| Router `*)` default catches `ping` if case order is wrong | Medium | Insert `ping)` block at lines 607-609, confirmed before `*)` at line 608 |
-| ANSI color codes in `pong` output break CI assertions | Medium | `echo "pong"` — no color wrappers; color helpers are for diagnostics only |
-| `lib/helpers.sh` not found in test environments | Low | Inline fallback functions already established in `sw-hello.sh:18-21`; copy verbatim |
+1. **Router insertion point** — `scripts/sw` is 617 lines. The `*)` wildcard is at line 608. A mis-placed insertion (e.g., inside a nested `case` block like the `version` sub-case at lines 591–601) would silently mis-route `ping`. Mitigation: insert immediately after the `hello)` block at line 607, matching the existing pattern exactly.
 
----
+2. **`set -euo pipefail` + arithmetic** — `((PASS++))` returns exit code 1 when the result is 0 (i.e., on the very first increment from 0). This is not an issue here because `PASS` starts at 0 and `((PASS++))` only runs on the success branch of an `if` block — the outer `if` already exited the block. Confirmed safe in `sw-hello-test.sh`. However, a bare `((PASS++))` as a standalone statement at the top level *would* abort under `pipefail` if `PASS` were 0 — never do this outside a conditional.
 
-## Error Boundaries
+3. **`package.json` test chain ordering** — `npm test` is a single `&&` chain. If `sw-ping-test.sh` is appended after the last existing test, a failure in any prior test will skip it; conversely, a failure in `sw-ping-test.sh` stops subsequent tests. This is acceptable and consistent with how all other tests are registered.
 
-| Component | Errors it owns | Propagation |
-|-----------|---------------|-------------|
-| `scripts/sw-ping.sh` — arg parser | Unrecognized flags → `error()` to stderr + `exit 1` | Terminal; caller observes exit code |
-| `scripts/sw-ping.sh` — ERR trap | Unexpected bash errors (e.g., `echo` fails on broken stdout) | Prints `ERROR: file:line status` to stderr; exits non-zero |
-| `scripts/sw` — router | `ping` token not in case → `*)` handler, `exit 1` | Terminal; would only occur if case entry is missing — covered by integration test |
-| `scripts/sw-ping-test.sh` | Assertion failures increment `$FAIL`; final `exit 1` if `FAIL > 0` | CI sees non-zero exit; `npm test` fails |
-
-**Error non-propagation by design:** `sw-ping.sh` has no network calls, no file I/O, no subprocess spawning. The only possible failures are (a) broken stdout (environment issue, not command bug) or (b) unexpected argv (user error). Both terminate immediately with a non-zero exit. There is no retry logic, no partial state, and no cleanup required.
+4. **Output exactness** — The test asserts `output == "pong"` with `assert_equals`. If `lib/helpers.sh` is on the path and `info()` or other helpers emit prefix characters before `echo "pong"`, the test will fail. Mitigation: `echo "pong"` must be a bare `echo`, not wrapped in any helper function.
 
 ---
 
 ## Validation Criteria
 
-- [ ] `bash scripts/sw-ping.sh` outputs exactly `pong` (one line, no trailing spaces, no ANSI codes) and exits 0
-- [ ] `bash scripts/sw-ping.sh --help` outputs text containing `USAGE` and exits 0
-- [ ] `bash scripts/sw-ping.sh -h` same as `--help`
-- [ ] `bash scripts/sw-ping.sh --version` outputs a string matching `^[0-9]+\.[0-9]+\.[0-9]+` and exits 0
-- [ ] `bash scripts/sw-ping.sh --invalid` exits 1 and writes to stderr (not stdout)
-- [ ] `bash scripts/sw-ping-test.sh` reports `PASS: 6 FAIL: 0` and exits 0
-- [ ] `bash scripts/sw ping` outputs `pong` and exits 0 (router integration)
-- [ ] `npm test` exits 0 with all suites passing (regression gate)
-- [ ] No new files other than `sw-ping.sh` and `sw-ping-test.sh` are created
-- [ ] `VERSION` in `sw-ping.sh` matches `package.json` `"version"` field (currently `3.2.4`)
+- [ ] `bash scripts/sw-ping-test.sh` exits 0 with output `PASS: 6 / FAIL: 0`
+- [ ] `scripts/sw-ping.sh` (direct) prints exactly `pong` to stdout (no ANSI codes, no prefix characters)
+- [ ] `scripts/sw-ping.sh` exits 0 on no-arg invocation; exits 1 on unknown flag
+- [ ] `shipwright ping` (via router) prints `pong` and exits 0 — confirms router dispatch is wired correctly
+- [ ] `shipwright ping --help` prints text containing `USAGE` and exits 0
+- [ ] `shipwright ping --version` prints a semver string matching `/^[0-9]+\.[0-9]+\.[0-9]+/` and exits 0
+- [ ] `shipwright ping --bogus` exits 1 and emits an error to stderr
+- [ ] `npm test` passes in full (no regressions in the 100+ existing test suites)
+- [ ] `shipwright version check` exits 0 — confirms `VERSION="3.2.4"` in `sw-ping.sh` matches `package.json`
+- [ ] `shellcheck scripts/sw-ping.sh` produces no errors (disable SC2034 for `VERSION` if needed, matching `sw-hello.sh` line 7)
