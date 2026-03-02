@@ -1,32 +1,39 @@
-Plan saved to `docs/plans/2026-03-02-ping-command.md`.
+Plan saved to `docs/plans/2026-03-02-add-ping-command.md`.
+
+---
 
 ## Summary
 
-The implementation plan covers 4 tasks (13 checklist items) across 4 files:
+**Plan: Add `shipwright ping` command**
 
-### Files to Create/Modify
-| Action | File |
-|--------|------|
-| Create | `scripts/sw-ping.sh` |
-| Create | `scripts/sw-ping-test.sh` |
-| Modify | `scripts/sw` (2 lines after `hello)` entry) |
-| Modify | `package.json` (1 insertion in test script) |
+### What the plan covers
 
-### Key Design Decisions
-- **Standalone script pattern** chosen (matches 100+ existing commands) over inline-in-router (would violate architecture)
-- `echo "pong"` with explicit `exit 0` — bare stdout, no helpers needed
-- 6 test cases: output match, exit code 0, --help, -h, --version, invalid option → exit 1
-- VERSION="3.2.4" to match package.json
+4 files touched, 10 tasks total:
 
-### Risks Mitigated
-- Router entry verified by testing `bash scripts/sw ping` after edit
-- Stdout target: bare `echo` with no stderr redirect
-- Test registration: insert after `sw-hello-test.sh` in the `npm test` chain
+| # | Task | Files |
+|---|------|-------|
+| 1 | Create `sw-ping.sh` (prints `pong`, exits 0) | `scripts/sw-ping.sh` (new) |
+| 2 | Make it executable + verify output | — |
+| 3 | Create `sw-ping-test.sh` (6 tests) | `scripts/sw-ping-test.sh` (new) |
+| 4 | Run tests, confirm `PASS: 6 FAIL: 0` | — |
+| 5 | Add `ping)` case to router after `hello)` | `scripts/sw` |
+| 6 | Verify `bash scripts/sw ping` → `pong` | — |
+| 7 | Insert `sw-ping-test.sh` in package.json test script | `package.json` |
+| 8 | Final test run | — |
+| 9-10 | Commit (4 commits, one per logical unit) | — |
 
-**Plan complete and saved to `docs/plans/2026-03-02-ping-command.md`. Two execution options:**
+### Design decision
+**Standalone script** chosen over inline router — consistent with 100+ existing commands, fully testable in isolation, zero architectural debt.
 
-**1. Subagent-Driven (this session)** — I dispatch a fresh subagent per task, review between tasks
+### Blast radius
+Minimal — 2 new files, +4 lines in `scripts/sw`, +1 entry in `package.json`. No existing behavior touched.
 
-**2. Parallel Session (separate)** — Open new session with executing-plans skill for batch execution
+---
+
+**Two execution options:**
+
+**1. Subagent-Driven (this session)** — I dispatch a fresh subagent per task, review between tasks, fast iteration
+
+**2. Parallel Session (separate)** — Open a new Claude Code session in this worktree and run `superpowers:executing-plans`
 
 Which approach?
