@@ -1,237 +1,199 @@
-# Design: Add a hello command that prints 'hello world' to the shipwright CLI
+Now I have everything I need. Here is the ADR:
+
+---
+
+# Design: Add a shipwright ping command that prints pong to stdout and exits 0
 
 ## Context
 
-Shipwright is a CLI orchestration tool with 100+ modular commands, each implemented as standalone bash scripts. The hello command is a simple demonstration command that:
-- Outputs exactly "hello world" when invoked
-- Provides `--help` and `-h` flags for usage information
-- Integrates with Shipwright's established command router pattern
-- Must follow strict Bash 3.2 compatibility and error-handling conventions
+Shipwright exposes 100+ subcommands through a central CLI router (`scripts/sw`). Each command is a standalone bash script (`scripts/sw-<name>.sh`) dispatched via a `case` statement using `exec`. A `hello` command already exists as the canonical reference implementation of this pattern.
 
-**Codebase Constraints:**
-- All commands follow the same modular script pattern in `scripts/`
-- Router dispatch in `scripts/sw` uses case statements with `exec`
-- Mandatory conventions: `set -euo pipefail`, `VERSION` constant, ERR trap, no Bash 4.x+ features
-- Test files mirror command files (e.g., `sw-hello.sh` ↔ `sw-hello-test.sh`)
+The `ping` command is a minimal health-check primitive: `shipwright ping` → prints `pong` to stdout, exits 0. It has no external dependencies, no side effects, and no state. The only constraints are:
+
+1. Must conform to the established Standalone Script Pattern (identical structure to `sw-hello.sh`)
+2. Must be Bash 3.2 compatible (no associative arrays, no `${var,,}`, no `readarray`)
+3. Must use `set -euo pipefail` + ERR trap
+4. Must carry `VERSION="3.2.4"` to stay consistent with the rest of the codebase
+5. Output must be exactly `pong` — no color prefix, no ANSI escape codes — because tests do an exact-string comparison
+
+---
 
 ## Decision
 
-**Chosen Approach:** Implement hello command as a standalone modular script following Shipwright's established Command Router pattern.
+**Standalone Script Pattern** — create `scripts/sw-ping.sh` as a structural clone of `scripts/sw-hello.sh` with a single behavioral change: the no-argument case prints `echo "pong"` instead of `echo "hello world"`.
 
-### Components & Interfaces
+The router entry (`ping)` case in `scripts/sw`) is inserted **before** `hello)` at line 605. The `*)`catch-all at line 608 is the unreachable-command guard; any new entry must be placed before it.
 
-```
-┌─────────────────────────────────────────────────────────────┐
-│                        Router (scripts/sw)                   │
-│  • Case statement dispatches "hello" to sw-hello.sh          │
-│  • Uses exec for subprocess execution                        │
-└──────────────────────────┬──────────────────────────────────┘
-                           │ exec → $SCRIPT_DIR/sw-hello.sh
-                           │
-┌──────────────────────────▼──────────────────────────────────┐
-│              Hello Command (scripts/sw-hello.sh)             │
-│  • Parses args: --help, -h, or error on unknown args        │
-│  • Outputs: "hello world" or help text                      │
-│  • Exit codes: 0 (success), 1 (error)                       │
-└──────────────────────────┬──────────────────────────────────┘
-                           │
-┌──────────────────────────▼──────────────────────────────────┐
-│           Test Suite (scripts/sw-hello-test.sh)              │
-│  • 5 unit tests covering all code paths                     │
-│  • Uses test-helpers.sh (assert_pass/assert_fail)           │
-│  • Verifies output, help, exit codes, invalid args          │
-└─────────────────────────────────────────────────────────────┘
-```
+The test file (`scripts/sw-ping-test.sh`) is a structural clone of `scripts/sw-hello-test.sh` — inline `assert_equals`/`assert_exit_code` helpers, 6 test functions, `PASS`/`FAIL` counters, exits 1 on any failure.
 
-### Interface Contracts
+**Note on package.json insertion point:** The plan states insertion between `sw-pipeline-vitals-test.sh` and `sw-pm-test.sh`. This is **incorrect**. Alphabetically, `ping` (p-i-**n**) sorts before `pipeline` (p-i-**p**) because `n < p`. The correct insertion is between `sw-patrol-meta-test.sh` and `sw-pipeline-composer-test.sh`.
 
-**Command Interface (bash):**
-```bash
-# Input
-$ shipwright hello [OPTIONS]
-
-# Options
---help, -h     Show usage information
-<invalid>      Exit with error code 1
-
-# Output
-STDOUT: "hello world"    (on success)
-STDOUT: <help text>      (on --help or -h)
-STDERR: <error message>  (on invalid args)
-
-# Exit Codes
-0               Success
-1               Invalid arguments or error
-```
-
-**Router Integration:**
-```bash
-# In scripts/sw main() function, case statement:
-case "$cmd" in
-    hello)
-        exec "$SCRIPT_DIR/sw-hello.sh" "$@"
-        ;;
-esac
-```
-
-### Data Flow
-
-```
-User Input (CLI)
-    ↓
-scripts/sw router
-    ├─ Parses command name: "hello"
-    ├─ Loads SCRIPT_DIR
-    └─ exec → sw-hello.sh with all args
-         ↓
-    sw-hello.sh
-    ├─ Parses args (--help, -h, or error)
-    ├─ Calls show_help() or main()
-    └─ Output to STDOUT
-         ↓
-    User sees output / help / error
-```
-
-### Error Boundaries
-
-| Layer | Responsibility | Error Handling |
-|-------|-----------------|-----------------|
-| Router | Command dispatch | If exec fails: bash returns non-zero (no cleanup needed) |
-| Hello Script | Argument parsing, output | Invalid args → show help, exit 1 |
-| Test Suite | Verify behavior | Test failures → exit 1, visible in `npm test` |
-
-**Error Propagation:**
-- Invalid args at CLI → `show_help()` + exit 1
-- Unknown flags → error message + exit 1
-- Router exec failure → bash error (rare, caught by ERR trap)
+---
 
 ## Alternatives Considered
 
-### 1. Inline Command in Router (`scripts/sw`)
-**Pros:** Single file, no new files to maintain  
-**Cons:**  
-- Violates Shipwright's established 100+ command pattern
-- Makes 617-line router harder to read and maintain
-- Untestable in isolation
-- Creates precedent for code bloat in router
+1. **Inline the ping handler in the router (`scripts/sw`)** — Pros: zero new files, no exec overhead. Cons: violates Single Responsibility — the router is a dispatcher, not an implementer; breaks the test boundary (no independent `bash scripts/sw-ping-test.sh` path); against established architecture for all 100+ commands. **Rejected.**
 
-**Rejected.** Architectural anti-pattern for this codebase.
-
-### 2. Shared Library (e.g., `lib/hello-logic.sh`)
-**Pros:** Reusable logic if multiple commands need greeting functionality  
-**Cons:**  
-- Over-engineered for a single 67-line command
-- Violates YAGNI (You Aren't Gonna Need It)
-- Adds unnecessary abstraction layer
-- Test setup becomes more complex
-
-**Rejected.** Premature abstraction; no clear reuse case.
-
-### 3. TypeScript Command (compiles to Node.js)
-**Pros:** Type safety, modern language  
-**Cons:**  
-- Breaks from 100% bash codebase
-- Requires build step and runtime (Node.js)
-- Contradicts Shipwright's bash-only philosophy
-- Incompatible with all existing Shipwright patterns
-
-**Rejected.** Architectural mismatch; Shipwright is pure bash.
+2. **Add `ping` as a shared library function** — Pros: reusable if multiple scripts need a health check. Cons: premature abstraction for a one-line output; introduces a dependency where none exists; over-engineered for the requirement. **Rejected.**
 
 ---
 
 ## Implementation Plan
 
-### Files to Create
+### Files to create
 
-1. **`scripts/sw-hello.sh`** (67 lines)
-   - Main command script
-   - Implements `main()`, `show_help()`
-   - Parses args and outputs "hello world"
-   - Follows script template (VERSION, ERR trap, Bash 3.2 compatible)
+| File | Lines | Purpose |
+|------|-------|---------|
+| `scripts/sw-ping.sh` | ~67 | Command implementation — mirrors `sw-hello.sh` exactly, `echo "pong"` in no-arg case |
+| `scripts/sw-ping-test.sh` | ~108 | 6-test suite — mirrors `sw-hello-test.sh` exactly, asserts output `pong` |
 
-2. **`scripts/sw-hello-test.sh`** (66 lines)
-   - Unit test suite with 5 tests
-   - Tests: exact output, help flags, exit codes, invalid args
-   - Uses `lib/test-helpers.sh` helpers
-   - Passes ✅ when `bash scripts/sw-hello-test.sh` runs
+### Files to modify
 
-### Files to Modify
-
-1. **`scripts/sw`** (2 lines added)
-   - Router case statement
-   - Add between existing commands (alphabetically ordered)
-   - Pattern: `hello) exec "$SCRIPT_DIR/sw-hello.sh" "$@" ;;`
+| File | Change |
+|------|--------|
+| `scripts/sw` | Insert `ping) exec "$SCRIPT_DIR/sw-ping.sh" "$@" ;;` before `hello)` at line 605 |
+| `package.json` | Insert `bash scripts/sw-ping-test.sh &&` between `sw-patrol-meta-test.sh` and `sw-pipeline-composer-test.sh` (alphabetical order) |
 
 ### Dependencies
 
-- **Internal:** `lib/test-helpers.sh` (for test harness only, via sourcing)
-- **External:** None (bash stdlib only)
-- **No new npm packages required**
+None. No new packages, no new shared libraries.
 
-### Risk Areas
+### Risk areas
 
-| Risk | Severity | Mitigation |
-|------|----------|-----------|
-| Router registration typo | Low | Manual verification + test execution |
-| Output format mismatch | Low | Unit test verifies exact string match |
-| Bash 3.2 compatibility | Very Low | No bash 4.x+ features (no `${var,,}`, no associative arrays) |
-| Exit code semantics | Very Low | Test suite covers both 0 (success) and 1 (error) paths |
-| Help flag parsing | Very Low | Tests verify both `--help` and `-h` work |
+| Risk | Affected location | Mitigation |
+|------|-------------------|------------|
+| Router entry placed after `*)` | `scripts/sw` line 608 | Insert at line 605 (before `hello)`), verified with `grep -n 'hello\|^\s*\*)' scripts/sw` |
+| `pong` output has trailing newline stripped | test `assert_equals "pong" "$output"` | `echo "pong"` adds one `\n`; command substitution `$()` strips it — both sides are stripped equally, assertion holds |
+| ERR trap fires during intentional exit 1 | `test_ping_invalid_option` | Use `|| local exit_code=$?` capture pattern (identical to `sw-hello-test.sh:92`) — ERR trap does not interfere |
+| `VERSION` drift | `sw-ping.sh` header | Hardcode `VERSION="3.2.4"` — same value as `sw-hello.sh:8` and `package.json` |
+| `chmod` not applied | `scripts/sw-ping.sh` | `chmod +x` immediately after creation, before any test run |
+
+---
+
+## Component Diagram
+
+```
+  ┌─────────────────────────────────────┐
+  │           scripts/sw                │
+  │         (CLI Router)                │
+  │                                     │
+  │  case "$cmd" in                     │
+  │    ping)  exec sw-ping.sh  "$@" ;;  │◄── NEW (line 605, before hello)
+  │    hello) exec sw-hello.sh "$@" ;;  │
+  │    *)     error "Unknown cmd" ;;    │
+  │  esac                               │
+  └──────────────┬──────────────────────┘
+                 │ exec (replaces process)
+                 ▼
+  ┌─────────────────────────────────────┐
+  │         scripts/sw-ping.sh          │
+  │         (Command Handler)           │
+  │                                     │
+  │  main()                             │
+  │    case "${1:-}" in                 │
+  │      --help|-h)  show_help; exit 0  │
+  │      --version)  echo $VERSION;     │
+  │                  exit 0             │
+  │      "")         echo "pong";       │◄── CORE BEHAVIOR
+  │                  exit 0             │
+  │      *)          error; exit 1      │
+  │    esac                             │
+  └─────────────────────────────────────┘
+                 ▲
+                 │ bash invocation
+  ┌─────────────────────────────────────┐
+  │       scripts/sw-ping-test.sh       │
+  │         (Test Harness)              │
+  │                                     │
+  │  assert_equals "pong" "$output"     │
+  │  assert_exit_code 0 $?              │
+  │  [[ output =~ "USAGE" ]]            │
+  │  [[ output =~ semver ]]             │
+  │  || local exit_code=$?  (exit 1)    │
+  └─────────────────────────────────────┘
+```
+
+---
+
+## Interface Contracts
+
+```bash
+# sw-ping.sh — public interface (all args optional)
+#
+# Input:  $1 — optional flag: --help | -h | --version | -v | (empty)
+# Output: stdout — "pong" (no-arg), help text (--help/-h), semver (--version/-v)
+# Stderr: error message on unknown option
+# Exit:   0 — success (pong, help, version)
+#         1 — unknown option
+
+sw_ping() {
+  # ""        → echo "pong" to stdout, exit 0
+  # --help/-h → echo help text to stdout, exit 0
+  # --version → echo "$VERSION" to stdout, exit 0
+  # *         → echo error to stderr, echo help, exit 1
+}
+
+# Router dispatch (scripts/sw)
+# Precondition: $cmd == "ping"
+# Postcondition: process replaced by sw-ping.sh via exec (no return)
+ping) exec "$SCRIPT_DIR/sw-ping.sh" "$@" ;;
+```
+
+---
+
+## Data Flow
+
+```
+User invokes: shipwright ping
+      │
+      ▼
+scripts/sw main()
+  → parses $1 as $cmd
+  → case "ping" → exec sw-ping.sh (stdin/stdout/stderr inherited)
+      │
+      ▼
+sw-ping.sh main()
+  → case "${1:-}" — no arg: ""
+  → echo "pong"           ← single call, no color prefix
+  → exit 0
+      │
+      ▼
+stdout: "pong\n"
+exit code: 0
+```
+
+For the test path:
+```
+bash scripts/sw-ping-test.sh
+  → output=$("$SCRIPT_DIR/sw-ping.sh")    ← subshell, stdout captured
+  → assert_equals "pong" "$output"         ← $() strips trailing newline
+  → PASS++
+```
+
+---
+
+## Error Boundaries
+
+| Component | Errors it handles | Propagation |
+|-----------|-------------------|-------------|
+| `sw-ping.sh` | Unknown CLI flag → `error()` to stderr + `exit 1` | Caller receives exit code 1; no trap interference |
+| `sw-ping.sh` ERR trap | Unexpected bash errors (e.g., broken pipe) | Prints `ERROR: $BASH_SOURCE:$LINENO` to stderr; exits non-zero |
+| `scripts/sw` router | `ping` command not found on PATH | Would fall to `*)` — prevented by correct case placement |
+| `sw-ping-test.sh` negative test | Intentional `exit 1` triggers ERR trap in test | Mitigated by `|| local exit_code=$?` capture (same as `sw-hello-test.sh:92`) |
+| `package.json` test runner | Any suite exits non-zero | `&&` chain halts; later suites do not run |
 
 ---
 
 ## Validation Criteria
 
-- [ ] **Script Syntax:** `bash -n scripts/sw-hello.sh` succeeds (no syntax errors)
-- [ ] **Router Registration:** Grep confirms `hello)` case in `scripts/sw` with correct exec syntax
-- [ ] **Test Suite Passes:** `bash scripts/sw-hello-test.sh` outputs 5/5 PASS
-- [ ] **CLI Integration:** `shipwright hello` outputs exactly "hello world\n"
-- [ ] **CLI Alias Works:** `sw hello` outputs exactly "hello world\n"
-- [ ] **Help Flags:** `shipwright hello --help` and `shipwright hello -h` show usage (non-empty output)
-- [ ] **Error Handling:** `shipwright hello --invalid` exits with code 1
-- [ ] **Bash Conventions Met:**
-  - [ ] Script has `set -euo pipefail`
-  - [ ] Script has `VERSION` constant matching `package.json`
-  - [ ] Script has ERR trap with proper error message
-  - [ ] No Bash 4.x+ features (case-insensitive expansion, associative arrays, etc.)
-  - [ ] Proper header comment block
-- [ ] **Full Test Suite:** `npm test` passes with no regressions (all 102 test suites)
-- [ ] **Reproducibility:** Second run of all validation steps produces identical results
-
----
-
-## Architectural Properties
-
-**Single Responsibility:** Hello command is responsible only for:
-- Parsing `--help`/`-h` flags
-- Outputting "hello world" or help text
-- Exit code semantics
-
-**Modularity:** Command is isolated in its own script; changes to hello do not affect:
-- Router logic
-- Other commands
-- Test harness
-- Test helpers
-
-**Testability:** Command can be tested without:
-- Full Shipwright CLI
-- Network calls
-- External dependencies
-- Mock binaries
-
-**Extensibility:** If greeting commands multiply later (`goodbye`, `greet <name>`), they follow identical pattern — no refactoring of hello command needed.
-
----
-
-## Historical Context & Lessons
-
-**Previous Iteration Failure:** "output missing: intake" (14 occurrences, weight: 127834)
-- Root cause: Test expected intake stage output; hello command didn't produce it
-- **Resolution:** Hello command is a leaf command, not a pipeline stage — no intake output needed
-- **Design implication:** Keep hello focused; don't conflate with pipeline machinery
-
-**Key Learning:** Shipwright's distinction between:
-- **Commands** (leaf): `sw-hello.sh`, `sw-version.sh` — standalone
-- **Stages** (composite): pipeline orchestration with intake/plan/build/test/etc.
-
-This design respects that boundary.
+- [ ] `bash scripts/sw-ping.sh` prints exactly `pong` (no color codes, no prefix characters)
+- [ ] `bash scripts/sw-ping.sh` exits with code 0
+- [ ] `bash scripts/sw-ping.sh --help` contains the string `USAGE`
+- [ ] `bash scripts/sw-ping.sh -h` contains the string `USAGE`
+- [ ] `bash scripts/sw-ping.sh --version` matches `^[0-9]+\.[0-9]+\.[0-9]+`
+- [ ] `bash scripts/sw-ping.sh --invalid` exits with code 1
+- [ ] `bash scripts/sw-ping-test.sh` reports `PASS: 6 FAIL: 0`
+- [ ] `bash scripts/sw ping` prints `pong` (router integration verified)
+- [ ] `npm test` passes with `sw-ping-test.sh` included and no regressions in existing suites
+- [ ] `sw-ping.sh` is executable (`ls -l scripts/sw-ping.sh | grep ^-rwx`)
+- [ ] `scripts/sw` `ping)` case appears before `hello)` and before `*)`
