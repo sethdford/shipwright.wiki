@@ -1,108 +1,86 @@
-Perfect! I've completed a comprehensive implementation plan for the hello command feature. Here's a summary:
-
-## 📋 Implementation Plan Summary
-
-### ✅ Status: COMPLETE & TESTED
-
-The hello command is **fully implemented** with all tests passing (5/5 green).
+Plan saved to `docs/plans/2026-03-01-ping-command.md`.
 
 ---
 
-### 📁 Files Modified
+# Ping Command Implementation Plan
 
-**New Files:**
-- `scripts/sw-hello.sh` (67 lines) — Command implementation
-- `scripts/sw-hello-test.sh` (66 lines) — Comprehensive test suite
+## Socratic Design Analysis
 
-**Modified Files:**
-- `scripts/sw` (line 605-606) — Router registration
+**Minimum viable change:** 4 touches — create `scripts/sw-ping.sh`, create `scripts/sw-ping-test.sh`, add `ping)` case to `scripts/sw` router, add entry to `package.json` test script.
 
----
+**Alternatives considered:**
 
-### 🎯 Requirements & Acceptance Criteria
+| Approach | Trade-offs |
+|----------|-----------|
+| **Standalone script** (chosen) | Identical to 100+ existing commands; fully isolated; testable independently; ~67 lines |
+| **Inline in router** | Fewer files but mixes concerns, no independent test path, against project architecture |
 
-All criteria met:
-- ✅ Command outputs exactly "hello world"
-- ✅ Works with both `shipwright hello` and `sw hello` (alias)
-- ✅ Supports `--help` and `-h` flags
-- ✅ Exit code 0 on success, 1 on error
-- ✅ Follows Shipwright bash conventions (3.2 compatible, pipefail, VERSION, ERR trap)
-- ✅ All tests pass
+**Chosen:** Standalone script — same pattern as `sw-hello.sh`, lowest blast radius.
 
 ---
 
-### 🏗️ Architecture Decision
+## Files to Modify
 
-**Selected: Standalone Script Pattern** (Option A)
-- Follows Shipwright's proven modular architecture with 100+ existing commands
-- Each command is a separate script, registered via case statement in router
-- Minimal blast radius (new files only)
-- Highly testable and maintainable
-
-**Rejected Alternatives:**
-- **Inline in router**: Violates patterns, creates architectural debt
-- **Shared library**: Over-engineered (YAGNI violation)
+| Action | File | Notes |
+|--------|------|-------|
+| Create | `scripts/sw-ping.sh` | New command — ~67 lines, mirrors sw-hello.sh |
+| Create | `scripts/sw-ping-test.sh` | 6-test suite — mirrors sw-hello-test.sh |
+| Modify | `scripts/sw` | Insert `ping)` case before `hello)` at line 605 |
+| Modify | `package.json` | Insert `bash scripts/sw-ping-test.sh &&` between pipeline-vitals and pm tests |
 
 ---
 
-### 🧪 Test Results
+## Implementation Steps
 
-```bash
-✓ hello outputs 'hello world'
-✓ hello --help shows help text  
-✓ hello -h shows help text
-✓ hello exits with code 0
-✓ hello with invalid option exits with non-zero code
-
-All 5 tests passed
-```
-
----
-
-### ⚠️ Risk Analysis
-
-| Risk | Likelihood | Status |
-|------|-----------|--------|
-| Router registration not wired | Low | ✅ MITIGATED (verified) |
-| Output format mismatch | Very Low | ✅ MITIGATED (test confirmed exact match) |
-| Exit codes incorrect | Very Low | ✅ MITIGATED (tests pass) |
-| Help text fails | Very Low | ✅ MITIGATED (both flags tested) |
-| Namespace collision | Very Low | ✅ MITIGATED (unique name) |
-| Symlink resolution fails | Very Low | ✅ MITIGATED (tests pass) |
+1. **Create `scripts/sw-ping-test.sh`** with 6 tests: output=`pong`, exit 0, `--help` contains `USAGE`, `-h` contains `USAGE`, `--version` matches semver, invalid option exits 1
+2. **Run test** — confirm fails (file not found) — TDD red phase
+3. **Create `scripts/sw-ping.sh`** — exact structure of `sw-hello.sh` with `echo "pong"` in the `""` case; `VERSION="3.2.4"`, `set -euo pipefail`, ERR trap
+4. **`chmod +x scripts/sw-ping.sh`**
+5. **Run `bash scripts/sw-ping-test.sh`** — confirm PASS: 6 FAIL: 0
+6. **Commit** `sw-ping.sh` + `sw-ping-test.sh`
+7. **Edit `scripts/sw`** — insert `ping) exec "$SCRIPT_DIR/sw-ping.sh" "$@" ;;` before `hello)` case
+8. **Verify `bash scripts/sw ping`** prints `pong`
+9. **Commit** router change
+10. **Edit `package.json`** — insert `bash scripts/sw-ping-test.sh &&` after `sw-pipeline-vitals-test.sh`
+11. **Run `npm test`** — confirm full suite passes
+12. **Commit** package.json
 
 ---
 
-### 📊 Task Breakdown
+## Task Checklist
 
-- ✅ Task 1: Create sw-hello.sh script with proper conventions
-- ✅ Task 2: Register command in router (scripts/sw)
-- ✅ Task 3: Create comprehensive test suite (5 test cases)
-- ✅ Task 4: Verify Bash conventions compliance
-- ✅ Task 5: Execute tests and verify all pass
-
----
-
-### 📝 Full Documentation
-
-Complete plan saved to: `.claude/IMPLEMENTATION_PLAN.md`
-
-Includes:
-- Executive summary
-- Requirements analysis
-- Design alternatives with trade-off analysis
-- Risk assessment with mitigations
-- Definition of done checklist
-- Testing strategy
-- Deployment & rollback procedures
-- Metrics & success criteria
-- Implementation notes for future extensions
+- [ ] Task 1: Create `scripts/sw-ping-test.sh` (6 tests)
+- [ ] Task 2: Run test — confirm fails (TDD red)
+- [ ] Task 3: Create `scripts/sw-ping.sh` (mirrors sw-hello.sh, outputs `pong`)
+- [ ] Task 4: `chmod +x scripts/sw-ping.sh`
+- [ ] Task 5: Run `bash scripts/sw-ping-test.sh` — PASS: 6 FAIL: 0
+- [ ] Task 6: Commit sw-ping.sh + sw-ping-test.sh
+- [ ] Task 7: Add `ping)` case to `scripts/sw` before `hello)` (line 605)
+- [ ] Task 8: Verify `bash scripts/sw ping` prints `pong`
+- [ ] Task 9: Commit router change
+- [ ] Task 10: Add `bash scripts/sw-ping-test.sh &&` to `package.json` test script
+- [ ] Task 11: Run `npm test` — confirm all suites pass
+- [ ] Task 12: Commit package.json
 
 ---
 
-### ✨ Next Steps
+## Risk Analysis
 
-The plan is complete and ready to proceed to the **design** stage of the pipeline. The implementation has been verified to be:
-- ✅ Complete
-- ✅ Tested
-- ✅ Following all conventions
-- ✅ Ready for code review
+| Risk | What Breaks | Mitigation |
+|------|-------------|------------|
+| Router entry after `*)` | `ping` is unreachable — falls through to "Unknown command" | Insert **before** `hello)` which is before `*)` |
+| Extra whitespace in `pong` output | `assert_equals "pong" "$output"` fails | Use bare `echo "pong"` — no color/prefix |
+| ERR trap + invalid option test | Trap fires on intentional exit 1 during test | Mirror hello-test pattern: `|| local exit_code=$?` |
+| package.json position | Test skipped if misplaced | Insert alphabetically between pipeline-vitals and pm |
+| VERSION drift | Conventions violation | Use `VERSION="3.2.4"` (from sw-hello.sh) |
+
+---
+
+## Definition of Done
+
+- [ ] `bash scripts/sw-ping.sh` prints exactly `pong`
+- [ ] Exit code is 0
+- [ ] `bash scripts/sw-ping-test.sh` → PASS: 6 FAIL: 0
+- [ ] `bash scripts/sw ping` prints `pong` (router verified)
+- [ ] `npm test` passes with ping test included
+- [ ] `sw-ping.sh` is executable and uses `set -euo pipefail`, `VERSION="3.2.4"`, ERR trap
