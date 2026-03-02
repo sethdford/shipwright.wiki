@@ -1,24 +1,45 @@
-Plan saved to `docs/plans/2026-03-02-add-ping-command.md`.
+Plan saved to `docs/plans/2026-03-02-ping-command.md`. Here's a summary:
 
-**Status: Implementation is already complete.** The feature was built in a prior pipeline iteration. Here's the summary:
+---
 
-## What Was Verified
+## Ping Command — Implementation Plan
 
-| Component | Status |
-|-----------|--------|
-| `scripts/sw-ping.sh` | ✅ Exists — prints `pong`, handles `--help`, `--version`, unknown flags |
-| `scripts/sw-ping-test.sh` | ✅ Exists — 6 tests, all passing |
-| `scripts/sw` router | ✅ Lines 605-606 dispatch `ping` correctly |
-| `package.json` | ✅ `bash scripts/sw-ping-test.sh` registered in test suite |
-| Test results | ✅ **PASS: 6 / FAIL: 0** |
+**4 files changed** (2 created, 2 modified), **13 tasks**.
 
-## Plan Summary
+### Design Decision
+**Standalone script pattern** — identical to `sw-hello.sh`. Rejected inline-in-router because it violates every established convention and can't be tested in isolation.
 
-The plan documents the full Socratic analysis:
+### Alternatives Considered
+| Option | Trade-offs |
+|--------|-----------|
+| Standalone script (chosen) | +Consistent, +Modular, +Testable. 3 files, minimal blast radius |
+| Inline in router | -Inconsistent, -Untestable, -Mixes concerns. Rejected |
 
-- **Alternatives considered:** Inline in router (rejected — untestable, inconsistent) vs. standalone script (chosen — modular, consistent with all 100+ existing commands)
-- **Risk analysis:** 5 risks identified with mitigations (router entry, output format, exit codes, Bash 3.2 compat, test registration) — all mitigated
-- **Definition of done:** 9 criteria — all satisfied
-- **Task decomposition:** 5 tasks with explicit dependencies
+### Files
+| Action | File |
+|--------|------|
+| Create | `scripts/sw-ping.sh` |
+| Create | `scripts/sw-ping-test.sh` (6 tests) |
+| Modify | `scripts/sw` (add `ping)` case after `hello)`) |
+| Modify | `package.json` (add ping test to `npm test` chain) |
 
-The pipeline can proceed directly to the **build/test** stage since all implementation work is done.
+### Definition of Done
+- `bash scripts/sw-ping.sh` → prints `pong`, exits 0
+- `bash scripts/sw-ping-test.sh` → `PASS: 6 FAIL: 0`
+- `bash scripts/sw ping` → prints `pong`
+- `npm test` → all suites pass
+
+### Key Risk Mitigations
+- No ERR trap in test file (avoids false failures on expected non-zero exits)
+- `((PASS++))` pattern matches `sw-hello-test.sh` exactly (bash 3.2 compatible)
+- Router case placed before `*)` default
+
+---
+
+**Plan complete and saved to `docs/plans/2026-03-02-ping-command.md`. Two execution options:**
+
+**1. Subagent-Driven (this session)** — I dispatch a fresh subagent per task, review between tasks, fast iteration
+
+**2. Parallel Session (separate)** — Open a new session with `superpowers:executing-plans`, batch execution with checkpoints
+
+Which approach?
