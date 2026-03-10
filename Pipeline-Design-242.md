@@ -1,117 +1,120 @@
-Root cause confirmed. Line 579 guards on `"["` only — objects (`{`) skip Case 2 entirely, fall through to Case 3, which falsely blames jq. Now writing the ADR.
+Now I have the full picture. Here's the ADR:
+
+---
 
 # Design: Misleading "jq not available" warning when Claude outputs JSON object instead of array
 
 ## Context
 
-`_extract_text_from_json()` in `scripts/sw-loop.sh:561-608` converts Claude's `--output-format json` responses into plain text for the build loop log. Claude can emit two JSON shapes:
+Claude CLI's `--output-format json` can produce either a JSON **array** (`[{...}]`) or a JSON **object** (`{...}`). Two functions in `sw-loop.sh` process this output:
 
-- **Array**: `[{"type":"result","result":"..."}]` — the common case
-- **Object**: `{"type":"result","result":"..."}` — observed when Claude outputs a single result
+1. **`_extract_text_from_json()`** (lines 561-618) — extracts `.result` text from Claude's JSON response. This function was **already fixed** in prior iterations: it now handles both array and object formats (Case 2, lines 579-606), so the misleading "jq not available" warning (Case 3, line 610) is only reachable when jq is genuinely absent. Tests 17-19 and 23 validate this.
 
-The function has three case guards:
+2. **`accumulate_loop_tokens()`** (lines 511-556) — parses token counts. This function is **still broken**: line 516 checks `head -c1 | grep -q '\['`, so JSON objects (starting with `{`) fall through to the regex fallback (lines 548-554), silently losing structured token/cost data.
 
-| Case | Guard (line) | Handles |
-|------|-------------|---------|
-| 2 | `first_char == "["` AND `command -v jq` (L579) | Arrays only |
-| 3 | `first_char == "[" OR first_char == "{"` (L599) | "JSON but no jq" |
-| 4 | everything else (L605) | Plain text passthrough |
-
-**The bug**: When Claude emits a JSON object, `first_char` is `{`. Case 2 skips it (only checks `[`). Case 3 catches it and prints `"JSON output but jq not available"` — even though jq IS available. The object is copied raw (unparsed JSON) into the log instead of extracting the `.result` field.
-
-**Constraints**:
-- Bash 3.2 compatible (no associative arrays, no `${var,,}`)
-- `sw-loop.sh` cannot be sourced in tests (no source guard; `main()` runs unconditionally) — tests extract the function via `sed`
-- Existing tests cover: empty files, valid JSON arrays, plain text, nested arrays, binary — but **no JSON object test**
+### Constraints
+- Bash 3.2 compatibility (no associative arrays, no `readarray`)
+- `jq` may not be available — regex fallback must always exist
+- Atomic changes only — this is a bugfix, not a refactor
 
 ## Decision
 
-**Extend Case 2 to handle both `[` and `{` first characters**, branching on array vs object for the jq expression. This is the minimal fix that addresses the root cause.
+**Fix `accumulate_loop_tokens()` to handle JSON objects the same way `_extract_text_from_json()` already does** — check for both `[` and `{` as the first character, then use the appropriate jq expression (`.[-1].usage.*` for arrays, `.usage.*` for objects).
 
-### Data Flow (after fix)
+This mirrors the pattern already validated in `_extract_text_from_json()` and keeps the two JSON-parsing functions symmetric.
+
+### Component Diagram
 
 ```
-Claude JSON output
-  ├─ first_char == "[" or "{"  AND  jq available  →  Case 2 (jq extraction)
-  │    ├─ "[": jq '.[-1].result // empty'   (array → last element)
-  │    └─ "{": jq '.result // empty'        (object → direct field)
-  │    ├─ found .result  →  write to log, return
-  │    ├─ try .content fallback (array: '.[].content', object: '.content')
-  │    └─ neither found  →  warn "no .result field", write placeholder
-  ├─ first_char == "[" or "{"  AND  jq NOT available  →  Case 3 (raw copy)
-  │    └─ warn "jq not available" (now accurate)
-  ├─ empty/missing file  →  Case 1 (placeholder or stderr)
-  └─ anything else  →  Case 4 (plain text passthrough)
+Claude CLI (--output-format json)
+    │
+    │  JSON array: [{result: "...", usage: {...}}]
+    │  — OR —
+    │  JSON object: {result: "...", usage: {...}}
+    │
+    ├──→ _extract_text_from_json()   [ALREADY FIXED]
+    │      ├─ Case 2a: array + jq → jq '.[-1].result'
+    │      ├─ Case 2b: object + jq → jq '.result'
+    │      ├─ Case 3: JSON + no jq → raw copy + warning
+    │      └─ Case 4: not JSON → raw copy
+    │
+    └──→ accumulate_loop_tokens()    [NEEDS FIX]
+           ├─ Branch A: array + jq → jq '.[-1].usage.*'  ← exists
+           ├─ Branch B: object + jq → jq '.usage.*'      ← MISSING
+           └─ Fallback: regex parsing                     ← exists
 ```
 
-### Error Handling
+### Interface Contracts
 
-- All jq calls use `2>/dev/null` + `|| true` to suppress parse errors on malformed JSON
-- If jq succeeds but `.result` is null/empty, falls back to `.content`, then to a placeholder with a warning pointing to the raw file
-- Case 3's warning message is now only reachable when `command -v jq` genuinely fails — the message becomes accurate by construction
+```typescript
+// accumulate_loop_tokens(log_file: string): void
+// Precondition: log_file is a path to a file (may not exist)
+// Postcondition: LOOP_INPUT_TOKENS, LOOP_OUTPUT_TOKENS, LOOP_COST_MILLICENTS
+//                are incremented by values parsed from the file
+// Error contract: never fails — all parse errors default to 0
 
-### Bash 3.2 Compliance
+// _extract_text_from_json(json_file: string, log_file: string, err_file: string): 0
+// Precondition: json_file path provided (file may be empty/missing)
+// Postcondition: log_file contains extracted text or placeholder
+// Error contract: always returns 0 — never causes pipeline failure
+```
 
-The fix uses only `[[ ]]` string comparisons and `||` operators — no features beyond Bash 3.2.
+### Data Flow
+
+```
+accumulate_loop_tokens(log_file)
+  → read first char of file
+  → if '{' or '[' AND jq available:
+      → if '[': jq '.[-1].usage.input_tokens // 0'   (array path)
+      → if '{': jq '.usage.input_tokens // 0'        (object path)  ← NEW
+      → accumulate into LOOP_INPUT_TOKENS, LOOP_OUTPUT_TOKENS
+      → parse cost_usd or estimate from model rates
+  → else:
+      → regex fallback (unchanged)
+```
+
+### Error Boundaries
+
+| Component | Error Source | Handling |
+|-----------|------------|----------|
+| `accumulate_loop_tokens` | jq parse failure | `|| echo "0"` fallback per field |
+| `accumulate_loop_tokens` | missing file | early `return 0` |
+| `accumulate_loop_tokens` | non-numeric jq output | `${var:-0}` default |
+| `_extract_text_from_json` | jq failure | `|| true` + fallback to `.content` then placeholder |
 
 ## Alternatives Considered
 
-1. **Fix only the warning message in Case 3 (Option B from issue)** — Pros: One-line change, zero risk of regression. Cons: Doesn't fix the actual problem — JSON objects would still be copied raw into the log instead of extracting `.result`. Users still see unparsed JSON in build logs. Treats the symptom, not the cause.
+1. **Unified normalization layer** — Pre-process all Claude output into a canonical array format before any parsing.
+   - Pros: Single parsing path, DRY
+   - Cons: Adds a new abstraction for a two-function problem; over-engineering for a bugfix; risk of breaking existing array handling
 
-2. **Normalize all JSON to arrays before Case 2** — Pros: Single jq codepath, no branching. Cons: Requires an extra jq invocation (or `sed` hack) to wrap objects in `[]`. More complex, higher risk of breaking valid array inputs. Over-engineered for a two-branch problem.
+2. **Remove the jq path entirely, use only regex** — Since regex fallback exists, just always use it.
+   - Pros: Simpler, no jq dependency
+   - Cons: Loses structured parsing (cost_usd, cache tokens); regex is fragile and can't extract nested fields; significant accuracy regression
 
-3. **Use Python/Node for JSON parsing instead of jq** — Pros: Richer parsing capabilities. Cons: Adds a runtime dependency to a function that runs in the hot path of every build loop iteration. jq is already a project dependency. Massive over-engineering.
+3. **Wrap Claude CLI to force array output** — Add `| jq '[.]'` or similar wrapper.
+   - Pros: Guarantees array format downstream
+   - Cons: Brittle coupling to Claude CLI internals; breaks if CLI changes; adds a jq dependency to the wrapper itself
 
 ## Implementation Plan
 
-- **Files to create**: None
-- **Files to modify**:
-  - `scripts/sw-loop.sh` (lines 578-603) — Restructure Case 2 guard and add object jq expressions
-  - `scripts/sw-loop-test.sh` — Add 3 new test cases for JSON object extraction
-- **Dependencies**: None (jq already required)
-- **Risk areas**:
-  - The `sed -n '/^_extract_text_from_json()/,/^}/p'` extraction in tests matches the first `}` at column 0. The restructured function must keep its closing `}` as the first such line, or the test extraction will break. Verified: the fix adds interior `if/else/fi` blocks but doesn't change the function boundary.
-  - Existing Test 18 (`valid.json` with array input) is the primary regression canary — it must continue to pass unchanged.
+- **Files to modify:**
+  - `scripts/sw-loop.sh` — Fix `accumulate_loop_tokens()` (lines 516-546) to handle `{` first-char alongside `[`, using `.usage.*` instead of `.[-1].usage.*` for objects
+  - `scripts/sw-loop-test.sh` — Add test for `accumulate_loop_tokens()` with JSON object input (functional test, not just grep-based)
+
+- **Files to create:** None
+
+- **Dependencies:** None (jq is already optional with regex fallback)
+
+- **Risk areas:**
+  - Arithmetic evaluation in bash: ensure jq output is always numeric before `$(( ))` — already handled by `${var:-0}` pattern
+  - The `head -c1` approach assumes no leading whitespace — same assumption as `_extract_text_from_json`, acceptable since Claude CLI output is deterministic
 
 ## Validation Criteria
 
-- [ ] JSON array input `[{"result":"Hello"}]` still extracts "Hello" (regression guard — Test 18)
-- [ ] JSON object input `{"result":"Object works"}` extracts "Object works" (new test)
-- [ ] JSON object with `.content` fallback `{"content":"Fallback"}` extracts "Fallback" (new test)
-- [ ] No "jq not available" warning emitted when jq IS available and input is a JSON object (new test)
-- [ ] Plain text passthrough still works (regression guard — Test 19)
-- [ ] Empty file handling still works (regression guard — Test 17)
-- [ ] Binary input doesn't crash (regression guard — Test 21)
-- [ ] All existing `sw-loop-test.sh` tests pass
-- [ ] No Bash 3.2 compatibility violations (`declare -A`, `readarray`, `${var,,}` etc.)
-
----
-
-## Systematic Debugging: Root Cause Analysis
-
-### Root Cause Hypothesis (ranked)
-
-1. **Missing `{` guard in Case 2 (95%)** — Line 579 checks `first_char == "["` only. Evidence: reading the code directly confirms the guard. A JSON object with `first_char == "{"` skips this block entirely.
-
-2. **Case 3 guard is too broad (4%)** — Line 599 catches both `[` and `{`, so objects that should have been handled by Case 2 get a false "no jq" warning. This is a consequence of #1, not an independent cause.
-
-3. **jq actually unavailable in some environments (1%)** — Ruled out: the `command -v jq` check on line 579 is never reached for objects because the `"["` check fails first. The jq availability is irrelevant to the bug.
-
-### Evidence Gathered
-
-- **`scripts/sw-loop.sh:579`**: `if [[ "$first_char" == "[" ]] && command -v jq` — confirmed array-only guard
-- **`scripts/sw-loop.sh:599-600`**: `if [[ "$first_char" == "[" || "$first_char" == "{" ]]` then `warn "JSON output but jq not available"` — confirmed false warning path for objects
-- **`scripts/sw-loop-test.sh:294-296`**: Test 18 only tests array JSON `[{...}]` — confirmed no object test exists
-- **Plan artifacts**: The implementation plan correctly identifies the root cause and proposes the right fix (extend Case 2)
-
-### Fix Strategy
-
-Extend Case 2's guard from `"["` to `"[" || "{"`, then branch internally on array vs object for jq expressions. This fixes the root cause (jq never tried for objects) rather than the symptom (wrong warning message). No previous failed attempt exists for this issue — this is the first execution.
-
-### Verification Plan
-
-1. Run existing `sw-loop-test.sh` — all 21+ tests must pass unchanged
-2. New test: JSON object with `.result` → extracts text correctly
-3. New test: JSON object with `.content` → fallback extraction works
-4. New test: capture stderr during object extraction → no "jq not available" warning
-5. Verify the `sed` function extraction in tests still works with the restructured function
+- [ ] `accumulate_loop_tokens()` correctly parses `input_tokens`, `output_tokens`, `cache_read_input_tokens`, `cache_creation_input_tokens`, and `total_cost_usd` from a JSON **object** (not just array)
+- [ ] New functional test: given `{"type":"result","result":"...","usage":{"input_tokens":100,"output_tokens":50},"total_cost_usd":0.003}`, token accumulators reflect correct values
+- [ ] Existing Test 23 continues to pass — no "jq not available" warning when jq IS present and output is a JSON object
+- [ ] All 69 existing sw-loop-test.sh tests continue to pass
+- [ ] Regex fallback still works when jq is absent (no regression)
+- [ ] No unrelated changes included in the diff
