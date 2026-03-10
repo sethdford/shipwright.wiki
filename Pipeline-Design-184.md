@@ -1,4 +1,4 @@
-Now I have a thorough understanding of the codebase. Here is the Architecture Decision Record:
+Now I have a thorough understanding of the implementation. Here's the ADR:
 
 ---
 
@@ -6,279 +6,280 @@ Now I have a thorough understanding of the codebase. Here is the Architecture De
 
 ## Context
 
-Pipeline failures today are classified by `daemon-failure.sh:classify_failure()` into 6 coarse categories (auth_error, api_error, invalid_issue, context_exhaustion, build_failure, unknown). This classification drives retry strategy but provides no root cause analysis, no fix suggestions, no historical learning, and no platform bug auto-filing.
-
-A parallel library `scripts/lib/root-cause.sh` (427 lines, 25+ tests) already exists on this branch with 7 finer-grained categories, fix suggestions, a learning system (`root-causes.jsonl`), and platform issue auto-creation. However, **nothing calls it** — the daemon doesn't source it, there's no CLI entry point, and the dashboard doesn't surface its data.
+Shipwright's daemon processes GitHub issues through a 12-stage pipeline. When pipelines fail, the daemon retries with escalation but has no systematic understanding of *why* failures occur. The same platform bug can trigger dozens of retries across different issues before a human notices the pattern. Meanwhile, `error-log.jsonl` (captured by the PostToolUse hook) and `events.jsonl` accumulate structured error data that goes unanalyzed.
 
 **Constraints:**
-- Bash 3.2 compatibility (no associative arrays, no `readarray`)
-- Daemon failure path is hot — must not block or crash on rootcause failures
-- `root-cause.sh` is a sourced library (module guard pattern), not a standalone script
-- Dashboard uses Bun/TypeScript with a pattern of `app.get("/api/...")` handlers returning `Response.json()`
-- All new functions must degrade gracefully when dependencies (jq, gh, events.jsonl) are missing
+- All scripts must be Bash 3.2 compatible (macOS default) — no associative arrays, no `readarray`
+- Must integrate into the existing `daemon_on_failure()` call chain without breaking retry logic
+- Must not create a circular dependency (classifier must work when Claude CLI is unavailable, ruling out LLM-based classification)
+- Must respect `NO_GITHUB` for local/offline mode
+- Dashboard is TypeScript/Bun; frontend uses vanilla TS with no framework
+- Persistence must use append-only JSONL (no SQLite schema changes needed)
 
 ## Decision
 
-**Integrate the existing `lib/root-cause.sh` library into the daemon failure path and surface data through CLI + dashboard. Do not build a new classification system.**
+**Regex-based pattern classifier** with historical confidence boosting, integrated at four layers: core library, daemon failure handler, CLI, and dashboard.
+
+### Architecture (5 Components)
+
+```
+┌─────────────────────────────────────────────────────────────────┐
+│                    Component Boundary Map                       │
+│                                                                 │
+│  ┌───────────────┐   ┌──────────────────┐   ┌───────────────┐ │
+│  │ 1. Classifier  │──▶│ 2. Learning      │──▶│ 3. Issue      │ │
+│  │ (pure logic)   │   │ (persistence)    │   │ (side effect) │ │
+│  │ root-cause.sh  │   │ root-cause.sh    │   │ root-cause.sh │ │
+│  └───────┬───────┘   └──────────────────┘   └───────────────┘ │
+│          │                                                      │
+│  ┌───────┴───────┐                          ┌───────────────┐  │
+│  │ 4. Daemon      │                          │ 5. Dashboard  │  │
+│  │ Integration    │                          │ (read-only)   │  │
+│  │ daemon-        │                          │ server.ts +   │  │
+│  │ failure.sh     │                          │ insights.ts   │  │
+│  └───────────────┘                          └───────────────┘  │
+│                                                                 │
+│  Dependencies flow inward:                                      │
+│  Daemon ──▶ Classifier ◀── Dashboard (reads JSONL only)        │
+│  Issue Creator ──▶ Classifier (gets classification, then acts) │
+└─────────────────────────────────────────────────────────────────┘
+```
+
+**Component responsibilities:**
+1. **Classifier** — Pure function: `(error_message, stage, exit_code) → {category, confidence, evidence}`. Seven categories with cascading regex priority. Default fallback: `code_bug` at 45%.
+2. **Learning Store** — Append-only JSONL at `~/.shipwright/optimization/root-causes.jsonl`. Atomic writes via tmpfile+mv. Capped at 500 entries. Feeds back into classifier via confidence boosting (±10 max).
+3. **Issue Creator** — Side-effect boundary: creates GitHub issues for `platform_bug`/`config_error` with >70% confidence. Deduplicates via `cksum` signature search. Guarded by `NO_GITHUB`.
+4. **Daemon Integration** — Calls `rootcause_main()` inside `daemon_on_failure()`, enriches retry/failure GitHub comments with root cause sections, emits `daemon.root_cause` events.
+5. **Dashboard** — Read-only consumer of `root-causes.jsonl`. Server endpoint aggregates by category with period filtering. Frontend renders colored distribution bars.
+
+### Interface Contracts
+
+```typescript
+// rootcause_classify(error_message: string, stage: string, exit_code: number): JSON
+interface Classification {
+  category: "rate_limit" | "context_exhaustion" | "infra_issue" | "platform_bug" | "config_error" | "external_dep" | "code_bug" | "unknown";
+  confidence: number;   // 0-99, never 100 (epistemic humility)
+  evidence: string[];   // matched pattern fragments
+  suggested_action: string;
+}
+
+// rootcause_main(error_message, stage, exit_code): JSON
+interface RootCauseResult {
+  category: string;
+  confidence: number;
+  evidence: string[];
+  suggested_action: string;
+  fix_suggestions: string;
+  actionability: number;  // 0-100
+}
+
+// GET /api/root-cause/breakdown?period=30
+interface RootCauseBreakdown {
+  breakdown: Array<{
+    category: string;
+    count: number;
+    percentage: number;    // integer 0-100
+    avg_confidence: number;
+  }>;
+  total: number;
+  period: number;  // days
+}
+
+// Learning entry (one line of root-causes.jsonl)
+interface LearningEntry {
+  category: string;
+  confidence: number;
+  message: string;       // first 200 chars (truncated)
+  recorded_at: string;   // ISO 8601
+}
+```
+
+**Error contracts:**
+- Classifier never fails — returns `{category:"unknown", confidence:0}` on any error
+- Learning write failure returns exit 1 but is always called with `|| true` from daemon
+- Issue creation failure logged as warning, never propagates
+- Dashboard endpoint always returns 200, empty `{breakdown:[], total:0}` on any error
 
 ### Data Flow
 
 ```
-Pipeline Fails
-      │
-      ▼
-daemon_on_failure()                    ←── scripts/lib/daemon-failure.sh
-      │
-      ├─ classify_failure()            ←── existing coarse classifier (unchanged)
-      │       │
-      │       ▼ failure_class
-      │
-      ├─ record_failure_class()        ←── existing (unchanged)
-      │
-      ├─ rootcause_main()  ◄── NEW ──── scripts/lib/root-cause.sh
-      │       │
-      │       ├─ rootcause_classify()      regex → category + confidence
-      │       │       │
-      │       │       └─ rootcause_boost_from_history()  ◄── NEW
-      │       │               reads root-causes.jsonl for pattern frequency
-      │       │
-      │       ├─ rootcause_suggest_fix()   category → actionable text
-      │       │
-      │       ├─ rootcause_learn()         append to root-causes.jsonl
-      │       │
-      │       └─ rootcause_create_platform_issue()  (if platform_bug, conf>70%)
-      │               creates GitHub issue via gh CLI
-      │
-      ├─ emit_event "daemon.root_cause_classified"
-      │
-      ├─ Enhanced retry comment         ←── adds root cause + suggestions
-      │
-      └─ Enhanced final failure comment ←── adds root cause analysis section
+Pipeline failure (exit != 0)
+        │
+        ▼
+daemon_on_failure()
+        │
+        ├─ 1. Extract last 100 lines of issue log
+        │
+        ├─ 2. rootcause_classify(log_tail, stage, exit_code)
+        │      └─ Cascading regex: rate_limit → context_exhaustion → infra → platform → config → external → code_bug → unknown
+        │
+        ├─ 3. rootcause_boost_from_history(message, category, confidence)
+        │      └─ Read root-causes.jsonl, match first 100 chars of message
+        │         Agreement: +2/match (max +10, cap 99)
+        │         Disagreement: -5/mismatch (floor 10)
+        │
+        ├─ 4. rootcause_suggest_fix(category) → actionable suggestions
+        │
+        ├─ 5. rootcause_learn(category, confidence, message)
+        │      └─ Atomic append to root-causes.jsonl
+        │
+        ├─ 6. rootcause_create_platform_issue() [conditional]
+        │      └─ Guards: platform_bug|config_error AND confidence>70 AND !NO_GITHUB
+        │      └─ Dedup: cksum signature search in open issues
+        │
+        ├─ 7. emit_event("daemon.root_cause", category, confidence)
+        │
+        └─ 8. Enrich GitHub comment with root cause section
+               └─ Collapsible <details> with category, confidence, suggestions
 
-
-CLI: shipwright root-cause
-      │
-      ├─ classify <msg>  → rootcause_main()
-      ├─ analyze         → rootcause_analyze_error_log()
-      ├─ report          → rootcause_report()
-      └─ history         → rootcause_analyze_history()  ◄── NEW
-
-
-Dashboard: GET /api/root-cause/breakdown
-      │
-      └─ Reads ~/.shipwright/optimization/root-causes.jsonl
-              │
-              └─ Aggregates by category, daily, trends
-                      │
-                      └─ Insights tab: bar chart + trend badge + recent errors
+Dashboard (async, independent):
+  GET /api/root-cause/breakdown
+        │
+        ├─ Read root-causes.jsonl
+        ├─ Filter by recorded_at >= (now - period days)
+        ├─ Group by category, aggregate count + avg confidence
+        └─ Return sorted breakdown JSON
 ```
-
-### Component Diagram
-
-```
-┌─────────────────────────────────────────────────────────────┐
-│                     DAEMON LAYER                            │
-│  sw-daemon.sh                                               │
-│    └─ lib/daemon-failure.sh                                │
-│         ├─ classify_failure()      [existing, unchanged]    │
-│         ├─ record_failure_class()  [existing, unchanged]    │
-│         └─ rootcause integration   [NEW: ~30 lines]        │
-│              wraps rootcause_main() in || true guard        │
-└──────────────────────┬──────────────────────────────────────┘
-                       │ sources
-┌──────────────────────▼──────────────────────────────────────┐
-│                  CLASSIFIER LIBRARY                         │
-│  lib/root-cause.sh  [existing: 427 lines, adding ~80]      │
-│    ├─ rootcause_classify()          [existing + boost]      │
-│    ├─ rootcause_suggest_fix()       [existing, unchanged]   │
-│    ├─ rootcause_learn()             [existing, unchanged]   │
-│    ├─ rootcause_create_platform_issue() [existing]          │
-│    ├─ rootcause_analyze_error_log() [existing, unchanged]   │
-│    ├─ rootcause_report()            [existing, unchanged]   │
-│    ├─ rootcause_main()              [existing, unchanged]   │
-│    ├─ rootcause_analyze_history()   [NEW]                   │
-│    └─ rootcause_boost_from_history()[NEW]                   │
-└──────────────────────┬──────────────────────────────────────┘
-                       │ reads/writes
-┌──────────────────────▼──────────────────────────────────────┐
-│                   DATA LAYER                                │
-│  ~/.shipwright/optimization/root-causes.jsonl               │
-│    { category, confidence, message, recorded_at }           │
-│  ~/.shipwright/events.jsonl                                 │
-│    daemon.root_cause_classified events                      │
-│  .claude/pipeline-artifacts/error-log.jsonl                 │
-│    raw error entries from PostToolUse hook                   │
-└──────────────────────┬──────────────────────────────────────┘
-                       │ read by
-┌──────────────────────▼──────────────────────────────────────┐
-│                  DASHBOARD LAYER                            │
-│  dashboard/server.ts                                        │
-│    └─ GET /api/root-cause/breakdown  [NEW endpoint]         │
-│  dashboard/src/types/api.ts                                 │
-│    └─ RootCauseBreakdown interface   [NEW type]             │
-│  dashboard/src/core/api.ts                                  │
-│    └─ fetchRootCauseBreakdown()      [NEW wrapper]          │
-│  dashboard/src/views/insights.ts                            │
-│    └─ Root cause breakdown card      [NEW visualization]    │
-└─────────────────────────────────────────────────────────────┘
-                       │ dispatches to
-┌──────────────────────▼──────────────────────────────────────┐
-│                    CLI LAYER                                 │
-│  scripts/sw                                                 │
-│    └─ root-cause) dispatch           [NEW: 1 line]          │
-│  scripts/sw-root-cause.sh            [NEW: ~80 lines]       │
-│    └─ classify | analyze | report | history                 │
-└─────────────────────────────────────────────────────────────┘
-```
-
-### Interface Contracts
-
-**Bash — `rootcause_classify(error_message, stage, exit_code) → JSON`**
-```
-Input:  error_message: string, stage: string ("build"|"test"|...), exit_code: string
-Output: {"category": "code_bug"|"infra_issue"|"rate_limit"|"context_exhaustion"|
-          "platform_bug"|"config_error"|"external_dep",
-         "confidence": 0-100,
-         "evidence": string[],
-         "suggested_action": string}
-Error:  Returns {"category":"unknown","confidence":0,...} on empty input — never fails
-```
-
-**Bash — `rootcause_analyze_history() → JSON`**
-```
-Input:  none (reads ~/.shipwright/optimization/root-causes.jsonl)
-Output: {"total": number, "categories": {"code_bug": N, ...}, "trends": {...}}
-Error:  Returns {"total":0,"categories":{},"trends":{}} if file missing
-```
-
-**Bash — `rootcause_boost_from_history(error_message, current_category) → number`**
-```
-Input:  error_message: string, current_category: string
-Output: "0" | "5" | "10" (confidence boost amount, printed to stdout)
-Error:  Returns "0" if learn file missing or grep fails
-```
-
-**Bash — `rootcause_main(error_message, stage, exit_code) → JSON`**
-```
-Input:  error_message: string, stage: string, exit_code: string
-Output: {"classification": <classify output>, "fix": <suggest_fix output>}
-Error:  Returns error message to stderr, exit 1 on empty input
-Side effects: appends to root-causes.jsonl, may create GitHub issue
-```
-
-**TypeScript — `GET /api/root-cause/breakdown?days=30`**
-```typescript
-interface RootCauseBreakdown {
-  total: number;
-  breakdown: Record<string, number>;        // category → count
-  daily: Record<string, Record<string, number>>; // "2026-03-09" → {category → count}
-  trends: {
-    platform_bugs_24h: number;
-    platform_bugs_7d: number;
-    trend: "increasing" | "stable_or_decreasing" | "no_data";
-  };
-  top_errors: Array<{
-    category: string;
-    confidence: number;
-    message: string;                         // truncated to 100 chars
-  }>;
-}
-// Error: 500 {"error": {"code": "INTERNAL_ERROR", "message": "..."}}
-```
-
-**TypeScript — `fetchRootCauseBreakdown(days?: number) → Promise<RootCauseBreakdown>`**
 
 ### Error Boundaries
 
-| Component | Error Source | Handling |
-|-----------|------------|----------|
-| `daemon-failure.sh` rootcause block | `rootcause_main` crashes | Wrapped in `|| true` — daemon continues with existing classify_failure result |
-| `rootcause_classify` | jq not available | Falls back to `echo '[]'` for evidence array |
-| `rootcause_analyze_history` | Missing jsonl file | Returns `{"total":0,...}` — empty-state-safe |
-| `rootcause_boost_from_history` | grep/learn file missing | Returns `"0"` — no boost applied |
-| `rootcause_create_platform_issue` | `NO_GITHUB` set, `gh` missing, API error | Returns 0 (skip) or 1 (failure logged), never crashes caller |
-| Dashboard endpoint | Missing/corrupt jsonl | Returns `{"total":0,"breakdown":{},...}` — frontend renders empty state |
-| Dashboard frontend | API 500 | Existing `checkDone()` pattern handles partial failures — card shows "No data" |
+| Boundary | Failure Mode | Behavior |
+|----------|-------------|----------|
+| Classifier regex | No pattern matches | Falls back to `code_bug` at 45% confidence |
+| Empty input | No error message provided | Returns `unknown` at 0% confidence |
+| Learning file missing | First classification ever | Skip boosting, pass through original confidence |
+| Learning write fails | Disk full, permissions | `|| true` — classification still returned |
+| GitHub API fails | Network, auth, rate limit | Warning logged, daemon continues with retry logic |
+| Duplicate issue check | `gh` CLI unavailable | Skip dedup, create issue anyway (rare double-create is acceptable) |
+| JSONL parse error | Malformed line in history | `jq` silently skips via `2>/dev/null` |
+| Dashboard file read | Missing/corrupt JSONL | Returns `{breakdown:[], total:0, period:N}` |
 
 ### Key Design Decisions
 
-**1. Two classifiers coexist — rootcause supplements, doesn't replace**
+**D1: Regex over LLM classification**
+- *Context*: Need classification to work when Claude CLI is unavailable (since Claude failures are what we're classifying)
+- *Decision*: Cascading regex with 7 category patterns
+- *Consequence*: Less accurate on ambiguous errors, but zero external dependencies and sub-millisecond latency
 
-*Context:* `classify_failure()` in daemon-failure.sh (6 categories) drives retry strategy. `rootcause_classify()` in root-cause.sh (7 categories) provides finer-grained analysis.
+**D2: Append-only JSONL over SQLite**
+- *Context*: `sw-db.sh` exists but adds complexity; learning data is write-heavy, read-infrequent
+- *Decision*: `~/.shipwright/optimization/root-causes.jsonl` with atomic append and 500-entry cap
+- *Consequence*: Simple, no migrations, but linear scan for reads (acceptable at 500 entries)
 
-*Decision:* Keep both. The daemon's existing `classify_failure` determines retry behavior (auth_error → no retry, api_error → 4 retries with long backoff). The root cause classifier runs *after* as an enrichment layer — it adds category/confidence/suggestions to comments and events but does not alter retry logic.
+**D3: Confidence boosting bounded at ±10**
+- *Context*: Historical learning must improve accuracy without runaway feedback loops
+- *Decision*: +2 per agreeing historical entry (max +10, cap 99), -5 per disagreeing entry (floor 10)
+- *Consequence*: Self-correcting — misclassifications get penalized, but a single bad entry can't tank confidence below 10
 
-*Alternative rejected:* Replace `classify_failure` with `rootcause_classify`. This would require mapping 7 rootcause categories to the 6 daemon categories and changing retry strategy — high risk for no immediate benefit.
+**D4: Issue creation threshold at >70% confidence**
+- *Context*: False positive GitHub issues create noise and erode trust
+- *Decision*: Only `platform_bug` and `config_error` categories with confidence strictly >70% trigger issue creation
+- *Consequence*: Misses some real platform bugs (false negatives), but avoids spamming the repo (acceptable trade-off since false negatives still get classified and logged)
 
-*Consequence:* A failure might be classified as `api_error` by the daemon (retry 4x with 5min backoff) and `rate_limit` by root cause (for comments/analytics). The categories overlap but are not identical. This is acceptable: retry strategy should be conservative (daemon), while analytics benefit from precision (rootcause).
-
-**2. Historical boosting via pattern frequency, not ML**
-
-*Context:* The plan calls for "decision tree trained on historical patterns." In a bash environment with JSONL files, true ML is impractical.
-
-*Decision:* Use simple frequency-based boosting: if `rootcause_boost_from_history()` finds that similar error messages (first 30 alphanum chars) have been classified 3+ times, boost confidence by 5%; 10+ times, boost by 10%. This is a lookup, not a model.
-
-*Alternative rejected:* Claude API call per failure for intelligent classification. Adds latency (2-5s), cost ($0.01+/failure), and a dependency on API availability in the failure path — precisely when APIs may be down.
-
-*Consequence:* Classification accuracy is bounded by regex quality. The historical boost only reinforces existing classifications, it cannot reclassify. This is acceptable for v1 — the learning system captures data that could power a more sophisticated classifier later.
-
-**3. Daemon integration is fail-safe by design**
-
-*Context:* The failure handler is critical path — if it crashes, the daemon may leave issues in a broken state.
-
-*Decision:* The entire rootcause block in `daemon_on_failure` is wrapped in guards:
-- `type rootcause_main >/dev/null 2>&1` before calling (function may not exist if source failed)
-- All rootcause calls use `2>/dev/null || echo ""` 
-- Variables default to empty/zero: `root_cause_category="unknown"`, `root_cause_confidence=0`
-- Comment enhancements use `${var:+...}` (only render if non-empty)
-
-*Consequence:* If root-cause.sh fails to source or any function errors, the daemon behaves exactly as it does today — the rootcause block produces no output and no side effects.
-
-**4. Dashboard reads JSONL directly, no database**
-
-*Context:* Root cause data lives in `~/.shipwright/optimization/root-causes.jsonl`. The dashboard could import it into SQLite (`sw-db.sh`) or read it directly.
-
-*Decision:* Read JSONL directly via `Bun.file().text()` + line splitting + JSON.parse. Filter and aggregate in-memory.
-
-*Alternative rejected:* SQLite import. Adds a migration, a new table, and a sync mechanism between jsonl and db. Over-engineered for a file that grows by ~1 entry per pipeline failure.
-
-*Consequence:* Performance degrades if root-causes.jsonl grows very large. Mitigated by filtering to only the last N days (default 30) and reading with a line limit. At typical failure rates (5-20/day), even 6 months of data is <4000 lines — trivial to parse.
+**D5: Two-layer classification in daemon**
+- *Context*: `daemon-failure.sh` already has a simple 5-class `classify_failure()` for retry strategy
+- *Decision*: Keep the simple classifier for retry decisions, add deep classifier (`rootcause_main()`) for analytics and issue creation
+- *Consequence*: Slight duplication, but the simple classifier drives retry logic (where speed matters) while the deep classifier drives learning and reporting
 
 ## Alternatives Considered
 
-1. **ML-based classifier using Claude API calls** — Pros: context-aware, handles novel error patterns, higher accuracy. Cons: adds API cost per failure ($0.01+), 2-5s latency in the failure path, fragile when the API itself is the failure cause (rate limits, outages), requires Bash-to-API plumbing. Rejected: over-engineered for v1; the regex classifier covers 7 well-defined categories and the learning system captures data for future sophistication.
+1. **LLM-based classifier** — Pros: Better accuracy on ambiguous errors, can understand novel failure modes / Cons: Creates circular dependency (Claude classifying Claude failures), adds API cost per failure, requires CLI availability, slower. **Rejected** for operational reliability.
 
-2. **Build entirely new classification system from scratch** — Pros: clean-slate design, no legacy patterns. Cons: discards 427 lines of working, tested code + 374 lines of passing tests. Violates the principle of building on existing work. The existing library already has classification, learning, issue creation, and reporting — the gap is purely integration. Rejected: wasteful.
+2. **SQLite decision tree** — Pros: Proper weighted decision tree, efficient queries, joins with events data / Cons: Requires schema migration, adds `sw-db.sh` dependency, more complex than needed for ~500 historical entries. **Rejected** as over-engineering — JSONL is sufficient at current scale.
+
+3. **Inline classification in daemon only (no library)** — Pros: Simpler, fewer files / Cons: Not reusable from CLI or pipeline scripts, can't test in isolation, violates single-responsibility. **Rejected** for testability and reuse.
 
 ## Implementation Plan
 
-- **Files to create:** `scripts/sw-root-cause.sh` (CLI entry point, ~80 lines)
-- **Files to modify:**
-  - `scripts/lib/root-cause.sh` — add `rootcause_analyze_history()`, `rootcause_boost_from_history()`, enhance `rootcause_classify()` (~80 lines added)
-  - `scripts/lib/daemon-failure.sh` — source root-cause.sh, wire rootcause_main into `daemon_on_failure()`, enhance comments (~50 lines added)
-  - `scripts/sw` — add `root-cause)` dispatch (1 line)
-  - `dashboard/server.ts` — add `/api/root-cause/breakdown` endpoint (~50 lines)
-  - `dashboard/src/types/api.ts` — add `RootCauseBreakdown` interface (~15 lines)
-  - `dashboard/src/core/api.ts` — add `fetchRootCauseBreakdown()` (~2 lines)
-  - `dashboard/src/views/insights.ts` — add breakdown card to Insights tab (~60 lines)
-  - `scripts/sw-root-cause-test.sh` — add tests for new functions (~50 lines)
-- **Dependencies:** None new. Uses existing jq, gh, Bun.
-- **Risk areas:**
-  - `daemon_on_failure` is the critical integration point — must be fail-safe (`|| true` wrapping)
-  - `rootcause_learn()` prepends entries (newest first via tmp+mv) — `rootcause_analyze_history()` must account for this ordering when using `tail`
-  - `rootcause_boost_from_history()` uses grep on the first 30 chars of error messages — special regex characters in error messages could cause grep failures; use `grep -F` (fixed string) not regex
-  - The `evidence` array in `rootcause_classify()` uses a fragile `printf + jq -Rs` pattern (line 117) — existing, not being changed, but worth noting
+### Files Created
+| File | Lines | Purpose |
+|------|------:|---------|
+| `scripts/lib/root-cause.sh` | ~428 | Core classifier, learning, issue creation, reporting |
+| `scripts/sw-root-cause.sh` | ~197 | CLI entry point (classify/analyze/report/history) |
+| `scripts/sw-root-cause-test.sh` | ~375 | 53 tests across 10 groups |
+
+### Files Modified
+| File | Change |
+|------|--------|
+| `scripts/lib/daemon-failure.sh` | Source root-cause.sh, call `rootcause_main()` in `daemon_on_failure()`, enrich GitHub comments |
+| `scripts/sw` | Add `root-cause)` case to CLI dispatcher (~2 lines) |
+| `scripts/sw-pipeline.sh` | Source `lib/root-cause.sh` |
+| `scripts/lib/pipeline-cli.sh` | Source `lib/root-cause.sh` |
+| `scripts/lib/pipeline-commands.sh` | Source `lib/root-cause.sh` |
+| `dashboard/server.ts` | Add `GET /api/root-cause/breakdown` endpoint (~65 lines) |
+| `dashboard/src/types/api.ts` | Add `RootCauseBreakdown` + `RootCauseBreakdownEntry` interfaces |
+| `dashboard/src/core/api.ts` | Add `fetchRootCauseBreakdown()` function |
+| `dashboard/src/views/insights.ts` | Add failure breakdown visualization (~35 lines) |
+| `scripts/sw-server-api-test.sh` | Add breakdown endpoint test |
+
+### Dependencies
+- None new. Uses existing `jq`, `gh`, and Bun runtime.
+
+### Risk Areas
+| Risk | Severity | Mitigation |
+|------|----------|------------|
+| Regex patterns too broad → misclassification | Medium | Conservative patterns requiring Shipwright-specific markers; 45% fallback confidence signals low certainty |
+| `root-causes.jsonl` grows unbounded | Low | Capped at 500 entries via tail slice on write |
+| `daemon_on_failure()` regression | Medium | Entire `rootcause_main()` call wrapped in `|| true`; existing `sw-lib-daemon-failure-test.sh` suite validates |
+| Dashboard endpoint slow on large JSONL | Low | 500-entry cap makes linear scan trivial (<5ms) |
 
 ## Validation Criteria
 
-- [ ] `./scripts/sw-root-cause-test.sh` passes all existing 25+ tests plus new tests for `rootcause_analyze_history`, `rootcause_boost_from_history`
-- [ ] `./scripts/sw-lib-daemon-failure-test.sh` passes — daemon integration doesn't break existing failure handling
-- [ ] `shipwright root-cause classify "rate limit 429"` returns JSON with `category: "rate_limit"`
-- [ ] `shipwright root-cause report` produces formatted output when root-causes.jsonl exists
-- [ ] `shipwright root-cause history` returns valid JSON
-- [ ] When `lib/root-cause.sh` is absent or fails to source, `daemon_on_failure()` behaves identically to current behavior (no regression)
-- [ ] Dashboard endpoint `GET /api/root-cause/breakdown` returns valid JSON matching `RootCauseBreakdown` schema
-- [ ] Dashboard Insights tab renders breakdown card without errors when data is empty
-- [ ] Platform bugs with confidence >70% emit `rootcause.platform_issue_created` event (existing behavior, verified not regressed)
-- [ ] `daemon.root_cause_classified` event emitted on every failure with category, confidence, daemon_class fields
-- [ ] `shipwright templates list` still shows all pipeline templates (discoverability check)
+- [ ] `scripts/sw-root-cause-test.sh` passes all 53 tests (classification per category, learning, boosting, issue creation guards, CLI subcommands)
+- [ ] `scripts/sw-lib-daemon-failure-test.sh` passes all 34 tests (no regression in retry/backoff logic)
+- [ ] `scripts/sw-server-api-test.sh` passes (new breakdown endpoint returns correct shape)
+- [ ] `npx vitest run --config dashboard/vitest.config.ts` passes all 284 tests (TypeScript types compile, API client works, insights view renders)
+- [ ] `scripts/sw-e2e-smoke-test.sh` passes all 19 tests (no pipeline regression)
+- [ ] `shipwright root-cause classify "rate limit exceeded"` returns `rate_limit` category with ≥90% confidence
+- [ ] `shipwright root-cause report` generates markdown report from empty and populated JSONL states
+- [ ] With `NO_GITHUB=1`, `rootcause_create_platform_issue()` is a no-op (verified by test)
+- [ ] `shipwright root-cause` appears in CLI help/dispatch (verifies router wiring)
+
+## Monitoring Checklist
+
+### P0 — First Pipeline Run After Deploy
+- Does `daemon_on_failure()` still retry correctly? (Check retry comments on a test issue)
+- Does the root cause section appear in failure comments? (Check GitHub issue timeline)
+- Are `daemon.root_cause` events emitted to `events.jsonl`?
+
+### P1 — First Week
+- Are classifications landing in `root-causes.jsonl`? (`shipwright root-cause history 10`)
+- Is confidence boosting working? (Same error type should show increasing confidence)
+- Are platform bug issues being created? (Check for auto-created issues with `[Platform Bug]` title prefix)
+- Is the dashboard breakdown rendering? (`GET /api/root-cause/breakdown`)
+
+### P2 — Two Weeks (Success Metric)
+- Are repeat platform failures decreasing >30%? (Compare `root-cause report` trend: 24h vs 7d)
+- Are auto-created platform issues being resolved? (Check issue close rate)
+- Is the classifier accuracy acceptable? (Manual spot-check 20 recent classifications)
+
+### Anomaly Detection Triggers
+- Spike: >10 `platform_bug` classifications in 1 hour (possible systemic issue)
+- Absence: Zero classifications after 24h of daemon operation (integration broken)
+- Confidence drift: Average confidence drops below 50% across categories (patterns need updating)
+
+### Auto-Rollback Decision Criteria
+Not applicable — this feature degrades gracefully. If the classifier fails, the daemon continues with its existing retry logic unchanged. The `|| true` guard ensures zero blast radius. Manual rollback (remove `source` lines) is sufficient if issues arise.
+
+## Schema Changes
+
+No schema changes. All persistence is append-only JSONL:
+- **New file**: `~/.shipwright/optimization/root-causes.jsonl`
+- **Format**: One JSON object per line, fields: `{category, confidence, message, recorded_at}`
+- **Rollback**: Delete the file. No other state depends on it.
+
+## Idempotency Strategy
+
+- **Classification**: Pure function given same inputs → same output (modulo history boosting, which is deterministic given same JSONL state)
+- **Learning writes**: Append-only with timestamps. Duplicates are harmless — frequency counting handles them naturally
+- **GitHub issue creation**: Deduplicates via `cksum` signature. Searches open issues before creating. Finding an existing match returns its URL instead of creating a duplicate
+
+## Rollback Plan
+
+1. Remove `source "${_daemon_failure_dir}/root-cause.sh"` from `scripts/lib/daemon-failure.sh`
+2. Remove `rootcause_main()` call block and `rc_section`/`rc_final_section` from `daemon_on_failure()`
+3. Remove `root-cause)` case from `scripts/sw`
+4. Remove `/api/root-cause/breakdown` handler from `dashboard/server.ts`
+5. Remove TypeScript additions from `types/api.ts`, `core/api.ts`, `views/insights.ts`
+6. Leave `root-causes.jsonl` in place (append-only, harmless)
+7. No schema migrations to reverse
