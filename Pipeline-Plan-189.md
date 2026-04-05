@@ -1,272 +1,309 @@
-Plan stage complete. Key findings:
+Plan written to `.claude/pipeline-artifacts/plan.md`. 
 
-**The decomposition described in issue #189 was already completed** on 2026-03-01 (commit `17bd421`). Current state:
-- `sw-pipeline.sh`: 266 lines (orchestration only)
-- 16 stage functions across 6 lib files (4,489 lines)
-- Total pipeline lib ecosystem: 18+ files, 11,538 lines
+**Summary of the plan:**
 
-**Remaining gaps** the build stage should address:
-1. **Test coverage**: Only 6/16 stage functions have unit tests. 10 stages need tests added to `sw-lib-pipeline-stages-test.sh`
-2. **Verification**: Run existing tests to confirm baseline passes
-3. **Documentation**: CLAUDE.md Shared Libraries section is stale (only lists `compat.sh`)
+The issue assumed sw-pipeline.sh was ~2839 lines, but prior work already decomposed it to 279 lines with stages in `lib/pipeline-stages-*.sh`. The remaining work is extracting cross-cutting concerns from `run_pipeline()` in `pipeline-execution.sh` (~390 lines of mixed orchestration):
 
-The plan is written to `.claude/pipeline-artifacts/plan.md` and pipeline state advanced to `design`.
-ed by the Strategic Intelligence Agent from stale hygiene data (line count from before decomposition). The decomposition was already completed in a prior pipeline. **Confidence: 95%**
-2. Issue was filed correctly but decomposition was done independently. **Confidence: 5%**
-3. The issue refers to a different decomposition scope. **Confidence: <1%**
+**4 new functions** in `pipeline-stages.sh`:
+1. `check_human_directives()` — skip-stage/human-message file handling
+2. `select_stage_model()` — UCB1/A/B intelligence model routing
+3. `broadcast_stage_discovery()` — post-success cross-pipeline learning
+4. `run_stage()` — unified stage runner (timing, audit, checks, retry, events)
 
-### Fix Strategy
+**Key design decision:** Extract composable middleware functions (Option B) rather than 14 per-stage wrappers (Option A), since most stages share identical orchestration — only build/test have special self-healing logic.
 
-The core decomposition is **already done**. Remaining work focuses on **closing gaps** in the acceptance criteria that the original decomposition left behind:
+**10 implementation tasks**, 2 new/modified test files, ~20 new unit tests, ~200 lines removed from `run_pipeline()`.
+mpound_quality()`, `stage_audit()` |
+| `lib/pipeline-stages-delivery.sh` | 965 | `stage_pr()`, `stage_merge()`, `stage_deploy()` |
+| `lib/pipeline-stages-monitor.sh` | 407 | `stage_validate()`, `stage_monitor()` |
 
-| Acceptance Criterion | Status | Gap |
-|---|---|---|
-| New lib/pipeline-stages.sh with stage functions | DONE | Functions use `stage_*` naming (not `run_*_stage`), consistent with codebase convention |
-| sw-pipeline.sh reduced to <1500 lines | DONE | 266 lines |
-| All existing tests pass | NEEDS VERIFICATION | Must run `sw-lib-pipeline-stages-test.sh` and `sw-pipeline-test.sh` |
-| New unit tests for each extracted stage function | **GAP** | Only 6/16 stages tested. Missing: spec_generation, design, test_first, spec_verification, compound_quality, audit, merge, deploy, validate, monitor |
-| Stage execution latency unchanged | NEEDS VERIFICATION | Baseline exists in memory (build 8506s, test 1365s) |
-| Documentation updated with architecture diagram | **GAP** | CLAUDE.md Shared Libraries section only lists `compat.sh`, missing all pipeline-stages-*.sh |
+Stage implementations are already in domain-specific lib files. The acceptance criteria "New lib/pipeline-stages.sh with functions: run_intake_stage, run_plan_stage, etc." and "sw-pipeline.sh reduced to <1500 lines" are **already satisfied** in spirit.
+
+### Remaining Work
+
+What's NOT yet decomposed is in `pipeline-execution.sh` — the `run_pipeline()` function (lines 507-897, ~390 lines) mixes **generic orchestration** with **stage-specific logic**:
+
+1. **Build-specific self-healing** (lines 612-648): Self-healing build+test loop with TDD integration
+2. **Stage-specific test skip** (lines 656-662): Skip test stage when handled by self-healing
+3. **Model routing** (lines 694-763): ~70 lines of intelligence model routing per stage
+4. **Post-success callbacks** (lines 789-821): Stage-specific discovery broadcasting, memory capture
+5. **Human intervention** (lines 542-569): Skip-stage directives, human messages
+
+These can be extracted into composable functions in `lib/pipeline-stages.sh`, creating the `run_<stage>_stage()` wrappers the issue requests.
+
+## Design Alternatives Considered
+
+### Option A: Create `run_<stage>_stage()` wrappers per stage (14 functions)
+- **Pros:** Matches issue acceptance criteria exactly; each stage independently testable
+- **Cons:** Lots of boilerplate — most wrappers would just call `stage_<id>()` since only build/test have special logic
+- **Rejected:** Too much duplication for minimal benefit
+
+### Option B: Extract cross-cutting concerns into composable middleware functions
+- **Pros:** DRY; each concern (model routing, human intervention, GitHub checks, discovery) becomes a testable function; `run_pipeline()` becomes a clean loop
+- **Cons:** Slightly more complex function signatures
+- **Chosen:** This approach
+
+### Option C: Do nothing — decomposition is already done
+- **Pros:** No risk of regression
+- **Cons:** Doesn't satisfy issue acceptance criteria; misses opportunity to simplify `run_pipeline()`
+- **Rejected:** Issue requests specific deliverables
 
 ## Component Diagram
 
 ```
-┌─────────────────────────────────────┐
-│         sw-pipeline.sh (266L)       │  Orchestration Layer
-│  CLI parsing → subcommand dispatch  │
-│  Sources all lib/ modules           │
-└──────────────┬──────────────────────┘
-               │ sources
-    ┌──────────┴──────────┐
-    │  scripts/lib/        │  Library Layer
-    │                      │
-    │ pipeline-cli.sh      │  CLI argument parsing, help
-    │ pipeline-commands.sh │  start/resume/status/abort
-    │ pipeline-execution.sh│  run_pipeline(), retry, self-healing
-    │ pipeline-state.sh    │  State read/write, progress tracking
-    │ pipeline-stages.sh   │  Base: show_stage_preview, helpers
-    │                      │
-    │ ┌── Stage Modules ─┐ │
-    │ │ stages-intake.sh  │ │  stage_intake, stage_spec_generation,
-    │ │                   │ │  stage_plan, stage_design
-    │ │ stages-build.sh   │ │  stage_test_first, stage_build, stage_test
-    │ │ stages-review.sh  │ │  stage_review, stage_spec_verification,
-    │ │                   │ │  stage_compound_quality, stage_audit
-    │ │ stages-delivery.sh│ │  stage_pr, stage_merge, stage_deploy
-    │ │ stages-monitor.sh │ │  stage_validate, stage_monitor
-    │ └───────────────────┘ │
-    │                       │
-    │ pipeline-detection.sh │  Task type, language detection
-    │ pipeline-intelligence*│  AI-powered analysis, scoring
-    │ pipeline-quality-*.sh │  Quality gates, bash compat checks
-    │ pipeline-github.sh   │  GitHub API helpers
-    │ pipeline-util.sh     │  Shared utilities
-    └───────────────────────┘
+sw-pipeline.sh (CLI router, 279 lines)
+    |
+    +-- lib/pipeline-cli.sh (argument parsing)
+    +-- lib/pipeline-commands.sh (start/resume/status/abort)
+    |       |
+    |       +-- lib/pipeline-execution.sh (orchestration loop)
+    |               |
+    |               +-- lib/pipeline-stages.sh (stage runner + helpers) <-- MODIFY
+    |               |       |
+    |               |       +-- run_stage()          <-- NEW: unified stage runner
+    |               |       +-- select_stage_model() <-- NEW: model routing extract
+    |               |       +-- check_human_directives() <-- NEW: human intervention
+    |               |       +-- broadcast_stage_discovery() <-- NEW: post-success hook
+    |               |       |
+    |               |       +-- lib/pipeline-stages-intake.sh (stage_intake, stage_plan, ...)
+    |               |       +-- lib/pipeline-stages-build.sh (stage_build, stage_test, ...)
+    |               |       +-- lib/pipeline-stages-review.sh (stage_review, ...)
+    |               |       +-- lib/pipeline-stages-delivery.sh (stage_pr, stage_merge, ...)
+    |               |       +-- lib/pipeline-stages-monitor.sh (stage_validate, stage_monitor)
+    |               |
+    |               +-- lib/pipeline-state.sh (state persistence)
+    |
+    +-- (intelligence, GitHub, memory modules)
 ```
 
 ## Interface Contracts
 
-All stage functions follow this contract:
-
 ```bash
-# Input: Global variables (set by sw-pipeline.sh before sourcing)
-#   ARTIFACTS_DIR   — path to .claude/pipeline-artifacts/
-#   PROJECT_ROOT    — repo root
-#   ISSUE_NUMBER    — GitHub issue number
-#   GOAL            — pipeline goal text
-#   MODEL           — Claude model to use
-#   TEST_CMD        — test command
-#   NO_GITHUB       — "true" to skip GitHub API calls
-#   PIPELINE_CONFIG — path to pipeline template JSON
-#   BASE_BRANCH     — base branch name
-#   GIT_BRANCH      — feature branch name
+# NEW: Unified stage runner — encapsulates timing, checks, audit, discovery
+# Called by run_pipeline() for each stage. Returns 0 on success, 1 on failure.
+# Side effects: updates stage status, emits events, writes model-routing.log
+run_stage() {
+    local stage_id="$1"          # e.g. "intake", "build", "plan"
+    local enabled_count="$2"     # total enabled stages (for progress display)
+    local completed_count="$3"   # stages completed so far
+    # Returns: 0=success, 1=failure
+    # Sets: LAST_STAGE_ERROR, LAST_STAGE_ERROR_CLASS (on failure)
+}
 
-# Output: Return code 0 on success, non-zero on failure
-# Side effects: Write artifacts to $ARTIFACTS_DIR/*.{json,md,log}
-# Error contract: Errors propagate via set -e; stage_error() for structured errors
+# NEW: Intelligence model routing for a stage
+# Extracts the ~70 lines of UCB1/A/B model routing from run_pipeline()
+select_stage_model() {
+    local stage_id="$1"
+    # Side effect: exports CLAUDE_MODEL, emits intelligence.model_* events
+    # Returns: 0 always (model selection is best-effort)
+}
 
-stage_<name>() {
-    # Read config from PIPELINE_CONFIG
-    # Read prior artifacts from ARTIFACTS_DIR
-    # Execute stage logic
-    # Write output artifacts to ARTIFACTS_DIR
-    # Return 0 on success
+# NEW: Check for human intervention directives (skip-stage, human-message)
+# Returns 0 if stage should proceed, 1 if skipped
+check_human_directives() {
+    local stage_id="$1"
+    # Returns: 0=proceed, 1=skipped (emits stage.skipped event)
+}
+
+# NEW: Post-success discovery broadcast
+broadcast_stage_discovery() {
+    local stage_id="$1"
+    # Side effect: calls sw-discovery.sh broadcast with stage-appropriate patterns
 }
 ```
 
 ## Data Flow
 
 ```
-stage_intake → intake.json, task-type
-    ↓
-stage_spec_generation → spec.json
-    ↓
-stage_plan → plan.md, dod.md, tasks.md
-    ↓
-stage_design → design.md
-    ↓
-stage_build → git commits (via sw-loop)
-    ↓
-stage_test → test-results.log, coverage data
-    ↓
-stage_review → review.md, review-diff.patch
-    ↓
-stage_spec_verification → spec-verification.md
-    ↓
-stage_compound_quality → compound-quality.md
-    ↓
-stage_audit → audit-trail.jsonl
-    ↓
-stage_pr → GitHub PR (PR number in artifacts)
-    ↓
-stage_merge → merged commit
-    ↓
-stage_deploy → deployment.json
-    ↓
-stage_validate → validation results
-    ↓
-stage_monitor → monitoring status
+run_pipeline() iterates stages from PIPELINE_CONFIG
+    |
+    +-- For each stage:
+    |   +-- check_human_directives(stage_id) -> skip or proceed
+    |   +-- check intelligence skip (existing pipeline_should_skip_stage)
+    |   +-- check already complete (get_stage_status)
+    |   +-- Handle self-healing build+test special case
+    |   +-- Gate check (approve/auto)
+    |   +-- Budget check
+    |   +-- select_stage_model(stage_id) -> sets CLAUDE_MODEL
+    |   +-- run_stage(stage_id, counts) -> timing, retry, events, audit, discovery
+    |
+    +-- Pipeline summary on completion
 ```
 
 ## Error Boundaries
 
-- **Stage-level**: Each stage function runs under `set -euo pipefail`. Errors bubble to `run_stage_with_retry()` in `pipeline-execution.sh`.
-- **Retry layer**: `run_stage_with_retry()` classifies errors (transient vs permanent) and retries transient failures.
-- **Self-healing**: `self_healing_build_test()` handles build→test feedback loops, re-entering build with error context.
-- **Pipeline-level**: `run_pipeline()` catches stage failures, updates state, and either retries or aborts.
+- `run_stage()` catches stage failures via `run_stage_with_retry()`, records error class/message, emits events. Returns 1 on failure — `run_pipeline()` handles pipeline-level failure response.
+- `select_stage_model()` is best-effort — all failures suppressed with `|| true`. Defaults to `_smart_model default sonnet`.
+- `check_human_directives()` is fail-safe — file read errors suppressed. Worst case: stage proceeds normally.
+- `broadcast_stage_discovery()` is fire-and-forget — all calls guarded with `2>/dev/null || true`.
 
 ## Files to Modify
 
-### Existing (modify)
-1. `scripts/sw-lib-pipeline-stages-test.sh` — Expand with tests for all 16 stage functions
-
-### Existing (no changes needed)
-- `scripts/sw-pipeline.sh` — Already 266 lines, pure orchestration
-- `scripts/lib/pipeline-stages-*.sh` — Already extracted and functional
+| File | Action | Lines Changed (est.) |
+|------|--------|---------------------|
+| `scripts/lib/pipeline-stages.sh` | Add `run_stage()`, `select_stage_model()`, `check_human_directives()`, `broadcast_stage_discovery()` | +180 |
+| `scripts/lib/pipeline-execution.sh` | Simplify `run_pipeline()` to use new functions | -200, +40 |
+| `scripts/sw-lib-pipeline-stages-test.sh` | Add unit tests for all new functions | +250 |
+| `scripts/sw-lib-pipeline-execution-test.sh` | New test file for execution orchestration | +200 (new file) |
 
 ## Implementation Steps
 
-### Step 1: Verify existing tests pass
-Run `sw-lib-pipeline-stages-test.sh` and `sw-pipeline-test.sh` to establish baseline.
+### Step 1: Extract `check_human_directives()` into `pipeline-stages.sh`
 
-### Step 2: Expand unit tests for untested stages
-Add tests to `sw-lib-pipeline-stages-test.sh` for the 10 missing stages:
+Move lines 542-569 from `run_pipeline()` into a standalone function. Lowest-risk extraction — pure file reads with no complex state.
 
-**scripts/lib/pipeline-stages-intake.sh:**
-- `stage_spec_generation()` — Test spec JSON output format, edge case with no issue body
-- `stage_design()` — Test design.md creation, ADR format
+### Step 2: Extract `select_stage_model()` into `pipeline-stages.sh`
 
-**scripts/lib/pipeline-stages-build.sh:**
-- `stage_test_first()` — Test TDD mode detection, test file generation
+Move lines 694-763 from `run_pipeline()`. Most complex extraction — UCB1 + A/B testing logic.
 
-**scripts/lib/pipeline-stages-review.sh:**
-- `stage_spec_verification()` — Test spec compliance checking
-- `stage_compound_quality()` — Test adversarial + E2E + DoD checklist
-- `stage_audit()` — Test audit trail JSONL format
+### Step 3: Extract `broadcast_stage_discovery()` into `pipeline-stages.sh`
 
-**scripts/lib/pipeline-stages-delivery.sh:**
-- `stage_merge()` — Test merge logic, branch protection checks
-- `stage_deploy()` — Test deployment tracking, environment handling
+Move lines 809-821 from `run_pipeline()`. Simple stage-to-pattern mapping + subprocess call.
 
-**scripts/lib/pipeline-stages-monitor.sh:**
-- `stage_validate()` — Test health check logic, issue closing
-- `stage_monitor()` — Test monitoring loop, auto-rollback trigger
+### Step 4: Create `run_stage()` in `pipeline-stages.sh`
 
-Each test follows the existing pattern: mock binaries, set up `$ARTIFACTS_DIR` with prerequisite artifacts, call the stage function, assert outputs.
+Composite function that wraps: timing, status updates, GitHub check runs, audit, retry, model outcome recording, vitals, and discovery broadcast. This is lines 766-852 of `run_pipeline()` refactored into a self-contained function.
 
-### Step 3: Run full test verification
-Run both the expanded unit tests and the E2E pipeline tests to confirm no regressions.
+### Step 5: Simplify `run_pipeline()` in `pipeline-execution.sh`
+
+Replace inline logic with calls to new functions. Main loop calls `check_human_directives`, `select_stage_model`, and `run_stage` instead of having all that logic inline.
+
+### Step 6: Write unit tests for new functions in `sw-lib-pipeline-stages-test.sh`
+
+- `check_human_directives`: skip-stage file, human-message file, no files, malformed files
+- `select_stage_model`: UCB1 path, A/B test path, no intelligence functions, graduated path
+- `broadcast_stage_discovery`: each stage type maps to correct patterns
+- `run_stage`: success path, failure path, timing recorded, events emitted
+
+### Step 7: Create `sw-lib-pipeline-execution-test.sh` for orchestration tests
+
+New test file covering:
+- `run_stage_with_retry`: plan artifact skip, error classification, retry backoff
+- `self_healing_build_test`: convergence detection, cycle limits
+
+### Step 8: Run existing tests to verify no regression
+
+```bash
+./scripts/sw-lib-pipeline-stages-test.sh
+./scripts/sw-pipeline-test.sh
+./scripts/sw-e2e-smoke-test.sh
+```
+
+### Step 9: Register new test in package.json
+
+Add `sw-lib-pipeline-execution-test.sh` to the test scripts in `package.json`.
+
+### Step 10: Update CLAUDE.md documentation
+
+Update the Architecture section to reflect the new function boundaries and the Shared Libraries table.
 
 ## Task Checklist
 
-- [x] Task 1: Verify sw-pipeline.sh is already decomposed (266 lines, orchestration only)
-- [x] Task 2: Verify stage functions exist in scripts/lib/pipeline-stages-*.sh (16 functions across 6 files)
-- [x] Task 3: Audit test coverage — identify untested stages (10 of 16 missing)
-- [ ] Task 4: Run existing tests to establish baseline
-- [ ] Task 5: Add unit tests for `stage_spec_generation()` and `stage_design()`
-- [ ] Task 6: Add unit tests for `stage_test_first()`
-- [ ] Task 7: Add unit tests for `stage_spec_verification()`, `stage_compound_quality()`, `stage_audit()`
-- [ ] Task 8: Add unit tests for `stage_merge()` and `stage_deploy()`
-- [ ] Task 9: Add unit tests for `stage_validate()` and `stage_monitor()`
-- [ ] Task 10: Run full test suite to verify no regressions
-- [ ] Task 11: Verify documentation in CLAUDE.md reflects current architecture
+- [ ] Task 1: Extract `check_human_directives()` from `run_pipeline()` into `pipeline-stages.sh`
+- [ ] Task 2: Extract `select_stage_model()` from `run_pipeline()` into `pipeline-stages.sh`
+- [ ] Task 3: Extract `broadcast_stage_discovery()` from `run_pipeline()` into `pipeline-stages.sh`
+- [ ] Task 4: Create `run_stage()` composite function in `pipeline-stages.sh`
+- [ ] Task 5: Refactor `run_pipeline()` in `pipeline-execution.sh` to use new functions
+- [ ] Task 6: Add unit tests for new functions to `sw-lib-pipeline-stages-test.sh`
+- [ ] Task 7: Create `sw-lib-pipeline-execution-test.sh` with orchestration tests
+- [ ] Task 8: Register new test file in `package.json`
+- [ ] Task 9: Run existing test suites to verify no regression
+- [ ] Task 10: Update CLAUDE.md documentation with new architecture
 
 ## Testing Approach
 
 ### Test Pyramid Breakdown
-- **Unit tests**: 20+ new assertions covering 10 untested stage functions (happy path + error cases)
-- **Integration tests**: Existing `sw-pipeline-test.sh` (58 tests) covers stage integration
-- **E2E tests**: Existing `sw-e2e-smoke-test.sh` (19 tests) covers full pipeline flow
+- **Unit tests** (~20 tests): Each new function tested in isolation with mocked dependencies
+  - `check_human_directives`: 4 tests (skip file, human message, no files, cleanup)
+  - `select_stage_model`: 5 tests (UCB1, A/B experiment, A/B control, graduated, no intelligence)
+  - `broadcast_stage_discovery`: 4 tests (plan, build, test, unknown stage)
+  - `run_stage`: 5 tests (success, failure, timing, audit, GitHub checks)
+- **Integration tests** (~5 tests): `run_pipeline()` with mocked stage functions to verify sequencing
+- **E2E tests** (existing): `sw-pipeline-test.sh` and `sw-e2e-smoke-test.sh` verify full pipeline flow
 
 ### Coverage Targets
-- All 16 stage functions have at least one unit test each
-- Error paths tested for stages that interact with external tools (gh, claude)
-- Mock-based isolation: no real Claude/GitHub calls in unit tests
+- 100% of new function code paths
+- Existing test suites pass without modification (critical requirement)
 
 ### Critical Paths to Test
-- **Happy path**: Each stage reads prerequisite artifacts and produces expected output
-- **Error case 1**: Stage fails when prerequisite artifacts are missing
-- **Error case 2**: Stage handles NO_GITHUB=true gracefully (no gh calls)
-- **Edge case 1**: Empty GOAL/ISSUE_NUMBER
-- **Edge case 2**: Stage called with DRY_RUN=true
+- **Happy path:** Stage runs, succeeds, timing/events recorded, discovery broadcast
+- **Error case 1:** Stage fails, error classified, pipeline halts with correct status
+- **Error case 2:** Human skip directive removes stage from skip file
+- **Edge case 1:** `select_stage_model()` with no intelligence functions available
+- **Edge case 2:** `run_stage()` when audit/vitals/checks functions don't exist (optional modules)
 
 ## Definition of Done
 
-- [x] `scripts/lib/pipeline-stages-*.sh` contains all 16 stage functions
-- [x] `sw-pipeline.sh` is <1500 lines (currently 266)
-- [ ] `sw-lib-pipeline-stages-test.sh` has tests for all 16 stage functions
-- [ ] `sw-lib-pipeline-stages-test.sh` passes (0 failures)
-- [ ] `sw-pipeline-test.sh` passes (0 failures)
-- [ ] No existing tests modified (all pass without changes)
-
-## Design Decisions
-
-### ADR-1: Accept existing `stage_*` naming instead of `run_*_stage`
-
-- **Context**: Issue asks for `run_intake_stage`, `run_plan_stage` naming. Codebase uses `stage_intake`, `stage_plan`.
-- **Decision**: Keep existing `stage_*` naming convention.
-- **Alternatives**: Rename all 16 functions to `run_*_stage` — rejected because it would break all existing callers (pipeline-execution.sh, pipeline-test.sh, etc.) with zero functional benefit.
-- **Consequences**: Issue acceptance criteria language doesn't match exact function names, but the intent is fully satisfied.
-
-### ADR-2: Expand existing test file instead of creating new ones
-
-- **Context**: Could create per-module test files (e.g., `sw-lib-pipeline-stages-intake-test.sh`).
-- **Decision**: Expand existing `sw-lib-pipeline-stages-test.sh`.
-- **Alternatives**: Split into 5 test files (one per module) — rejected because the existing test infrastructure (setup_test_env, mock binaries) is already configured in the single file, and the test suite is still manageable at ~500-600 lines.
-- **Consequences**: Single test file grows but remains under 700 lines. If it grows beyond that in future, split then.
-
-## Threat Model (STRIDE)
-
-**Not applicable** — This is a pure refactoring task with no user-facing input, authentication, authorization, or network changes. Stage functions only operate on local files and invoke CLI tools with controlled arguments. No new attack surface is introduced.
-
-## Security Checklist
-
-- No secrets in code (verified: stages use `$GITHUB_TOKEN` from environment, never hardcoded)
-- No new input validation points (stages read from controlled artifact files)
-- GitHub API calls gated by `$NO_GITHUB` check (existing pattern preserved)
+- [ ] `pipeline-stages.sh` exports: `check_human_directives`, `select_stage_model`, `broadcast_stage_discovery`, `run_stage`
+- [ ] `run_pipeline()` in `pipeline-execution.sh` uses new functions (reduced by ~200 lines)
+- [ ] All 102+ existing test suites pass without modification
+- [ ] New unit tests pass for each extracted function
+- [ ] New `sw-lib-pipeline-execution-test.sh` registered in `package.json`
+- [ ] No performance regression: function call overhead is negligible for shell (no new subshells)
+- [ ] CLAUDE.md updated with new architecture
 
 ## Failure Mode Analysis
 
-### FM-1: New tests interact with real GitHub/Claude APIs
-**Risk**: Tests accidentally call `gh` or `claude` without mocks, causing flaky CI or API rate limiting.
-**Mitigation**: All tests run with `NO_GITHUB=true`, mock binaries in `$PATH`, and `GH_AVAILABLE=true` (uses mock). The existing test infrastructure handles this — follow the same pattern.
+### 1. Variable Scope Breakage (CRITICAL)
+**What could break:** Extracted functions reference global variables (`ARTIFACTS_DIR`, `ISSUE_NUMBER`, `CLAUDE_MODEL`, etc.) that are set in `sw-pipeline.sh`. If a function is sourced in a different context (e.g., test env), variables may be unset.
+**Mitigation:** Each new function will use `${VAR:-default}` patterns for all global variable references, matching existing lib file conventions. Test environment sets all required globals (already shown in existing test setup).
 
-### FM-2: Stage function signatures change between plan and build
-**Risk**: The 10+ commits since decomposition may have changed function signatures or artifact formats.
-**Mitigation**: Read current source before writing each test (Step 2). Use Explore agent to verify function signatures at build time.
+### 2. Self-Healing Build+Test Coupling
+**What could break:** The build+test self-healing loop (lines 612-648) tightly couples build and test stages with counter management. Extracting this incorrectly could break the `completed` counter.
+**Mitigation:** Leave the self-healing block inline in `run_pipeline()` — it's already a special case that interleaves two stages. Only extract the per-stage concerns (model routing, timing, discovery).
 
-### FM-3: Test environment state leakage between test cases
-**Risk**: One test's artifacts interfere with another test, causing false passes/fails.
-**Mitigation**: Follow existing pattern: `setup_test_env` creates fresh `$TEST_TEMP_DIR`, `cleanup_test_env` removes it. Each test section can reset `$ARTIFACTS_DIR` contents.
+### 3. `return` vs `exit` in Sourced Functions
+**What could break:** Using `return` in a function that's called from a pipeline (`|`) or subshell would exit the subshell, not the calling function.
+**Mitigation:** Maintain direct function calls (no pipes). All new functions use `return 0`/`return 1` consistently. Test both success and failure paths.
 
-### Addressing FM-2 (most critical)
-Each test will be written by first reading the current implementation of the stage function being tested, ensuring the test matches the actual interface — not the interface described in the issue.
+### 4. Module Load Order
+**What could break:** New functions in `pipeline-stages.sh` reference functions from `pipeline-state.sh`, `pipeline-intelligence-skip.sh`, and helper modules. If sourced before those modules, functions will be undefined.
+**Mitigation:** `pipeline-stages.sh` is already sourced AFTER all dependency modules in `sw-pipeline.sh` (line 52, after lines 37-50). New functions use `type funcname >/dev/null 2>&1` guards before calling optional functions, matching existing patterns.
 
-## Risk Analysis
+## Baseline Metrics
 
-| Risk | Impact | Likelihood | Mitigation |
-|---|---|---|---|
-| Tests call real APIs | CI failures, rate limits | Low (mock infra exists) | Follow existing mock patterns |
-| Stage signatures changed | Tests written wrong | Medium | Read source before each test |
-| Test state leakage | False passes | Low | Fresh TEST_TEMP_DIR per run |
-| CLAUDE.md auto-sync conflict | Doc merge issues | Low | AUTO sections handle regeneration |
+Performance profiling is **not applicable** for this refactoring because:
+- Shell function calls have negligible overhead (~0.1ms per call)
+- No new subshells, subprocesses, or file I/O are introduced
+- The refactoring is a code reorganization, not an algorithm change
+- Pipeline stage latency is dominated by Claude API calls (30s-300s per stage), not shell orchestration
+
+The existing `STAGE_TIMINGS` mechanism already captures per-stage timing. We'll verify no regression by comparing before/after timings in the existing test suite.
+
+## Profiling Strategy
+
+Not applicable — see Baseline Metrics above. The refactoring moves code between files without changing execution paths.
+
+## Optimization Targets
+
+Not applicable — this is a refactoring for testability and maintainability, not performance.
+
+## Benchmark Plan
+
+Run `sw-pipeline-test.sh` (58 tests) and `sw-e2e-smoke-test.sh` (19 tests) before and after. Both suites complete in <60s and exercise the full pipeline orchestration path. Any timing regression >5% would indicate an issue.
+
+## Root Cause Hypothesis
+
+1. **Stale issue metadata** (Likelihood: HIGH) — The issue was created when sw-pipeline.sh was monolithic. Prior work already extracted stages. Evidence: sw-pipeline.sh is 279 lines, stage files exist.
+2. **Partial extraction** (Likelihood: HIGH) — Stages were extracted but orchestration concerns weren't. Evidence: `run_pipeline()` still has ~390 lines of mixed concerns.
+3. **Scope creep in orchestrator** (Likelihood: MEDIUM) — New features (model routing, discovery, human intervention) were added to `run_pipeline()` after the initial extraction, re-bloating it.
+
+## Evidence Gathered
+
+- `sw-pipeline.sh`: 279 lines (confirmed via `wc -l`)
+- `lib/pipeline-execution.sh`: 897 lines, with `run_pipeline()` spanning lines 507-897
+- Stage functions (`stage_intake`, `stage_plan`, etc.) already exist in `lib/pipeline-stages-*.sh`
+- Existing `sw-lib-pipeline-stages-test.sh` tests helper functions but not orchestration
+- No existing `sw-lib-pipeline-execution-test.sh`
+
+## Fix Strategy
+
+Complete the decomposition by extracting cross-cutting concerns from `run_pipeline()` into testable functions in `pipeline-stages.sh`. This differs from the original issue's assumption (extract stages from sw-pipeline.sh) because stages are already extracted — the remaining work is orchestration cleanup.
+
+## Verification Plan
+
+1. Run existing tests BEFORE changes to establish baseline
+2. Extract one function at a time, running tests after each
+3. Run full test suite after all extractions
+4. Verify `run_pipeline()` line count decreased by ~200 lines
+5. Verify new functions are independently testable
